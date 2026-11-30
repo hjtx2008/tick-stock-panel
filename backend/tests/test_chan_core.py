@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from itertools import pairwise
 
 import polars as pl
 import pytest
@@ -772,16 +773,17 @@ def _segment_strokes() -> list[Stroke]:
 
     刻意直接造 ``Stroke`` 而非从 K 线推导: K 线造数要凑够
     ``min_strokes_per_segment=3`` 笔且分型清晰, 冗长且脆弱。
-    价格形态: 下-上-下-上(前 4 笔成一段) → 上-下-上(第 2 段) → 末段延伸中。
+    价格形态: 前 3 笔成下行段 (特征序列底分型, 第一/二元素无缺口 → 第一种情况直接确认)
+    → 其后上行段延伸中。
     """
     spec: list[tuple[str, float, float]] = [
         ("down", 10.0, 8.5),
         ("up", 8.5, 9.5),
         ("down", 9.5, 7.0),
-        ("up", 7.0, 8.2),
-        ("down", 8.2, 7.8),
-        ("up", 7.8, 8.6),
-        ("down", 8.6, 7.2),
+        ("up", 7.0, 8.6),
+        ("down", 8.6, 7.8),
+        ("up", 7.8, 8.9),
+        ("down", 8.9, 7.2),
         ("up", 7.2, 8.5),
         ("down", 8.5, 8.0),
     ]
@@ -844,6 +846,81 @@ def test_unconfirmed_tail_segment_is_not_emitted_when_too_short() -> None:
     params = ChanParams(min_strokes_per_segment=999)
     segments = build_segments(strokes, params)
     assert segments == [] or all(s.confirmed for s in segments)
+
+
+def _strokes_from_points(points: list[float]) -> list[Stroke]:
+    """按笔端点价格序列造笔 (方向由相邻端点高低决定, 每笔 5 根 K)。"""
+    return _mk_strokes(
+        [("up" if b > a else "down", a, b, 5) for a, b in pairwise(points)]
+    )
+
+
+def test_segment_case1_confirms_on_feature_fractal_even_with_weak_rebound() -> None:
+    """第一种情况 (无缺口): 特征序列顶分型成立即确认, 不要求反弹高过第一元素。
+
+    回归背景: 旧实现要求「顶分型后的向上笔终点高于第一元素高点」, 下跌越猛、
+    反弹越弱反而不确认, 10→25 后跌到 5 仍整段判为上行线段。
+    """
+    strokes = _strokes_from_points([10, 20, 15, 25, 18, 19, 12, 14, 8, 9, 5])
+    segments = build_segments(strokes, ChanParams())
+    first = segments[0]
+    assert (first.direction, first.start_price, first.end_price) == ("up", 10, 25)
+    assert first.confirmed and first.end_index == 3
+    assert segments[1].direction == "down" and segments[1].start_index == 3
+
+
+def test_segment_feature_sequence_merges_included_elements_first() -> None:
+    """特征序列先做包含处理 (上行线段取高高) 再找分型。
+
+    元素 [16,20] [15,24] [17,23] 不做包含处理会在 24 处误判顶分型;
+    合并后为 [17,24], 顶分型实际在 30。
+    """
+    strokes = _strokes_from_points([10, 20, 16, 24, 15, 23, 17, 30, 22, 26, 12])
+    first = build_segments(strokes, ChanParams())[0]
+    assert first.confirmed
+    assert (first.end_price, first.end_index) == (30, 7)
+
+
+# 第二种情况样本: 第一元素 [15,20] 与第二元素 [25,30] 之间有缺口, 顶分型在 30
+_GAP_POINTS = [10, 20, 15, 30, 25, 28, 21]
+
+
+def test_segment_case2_needs_second_sequence_fractal() -> None:
+    """第二种情况: 第二特征序列 (向上笔 [25,28] [21,24] [22,27]) 出现底分型才确认。"""
+    strokes = _strokes_from_points([*_GAP_POINTS, 24, 22, 27, 19])
+    first = build_segments(strokes, ChanParams())[0]
+    assert first.confirmed
+    assert (first.end_price, first.end_index) == (30, 3)
+    # 确认日 = 第二序列第三元素 (第 8 笔) 走完
+    assert first.confirmed_date == strokes[8].confirmed_date
+
+
+def test_segment_case2_stays_unconfirmed_until_second_sequence_fractal() -> None:
+    strokes = _strokes_from_points([*_GAP_POINTS, 24, 22])
+    segments = build_segments(strokes, ChanParams())
+    assert len(segments) == 1
+    assert segments[0].confirmed is False
+    assert segments[0].direction == "up"
+
+
+def test_segment_feature_inclusion_does_not_swallow_first_element() -> None:
+    """分型第一、二元素之间不做包含处理。
+
+    下行线段的向上笔 [30,46] 包含前一元素 [38,44] 且创新低 30, 它是候选的分型
+    第二元素, 不能把 [38,44] 合并掉; 否则底分型凑不齐三个元素, 线段永不确认。
+    """
+    strokes = _strokes_from_points([50, 38, 44, 30, 46, 35, 48])
+    first = build_segments(strokes, ChanParams())[0]
+    assert first.confirmed
+    assert (first.direction, first.end_price, first.end_index) == ("down", 30, 3)
+
+
+def test_segment_case2_fractal_voided_when_price_exceeds_peak() -> None:
+    """第二序列成分型前价格越过 30 → 30 处的顶分型作废, 线段延续到新顶 32。"""
+    strokes = _strokes_from_points([*_GAP_POINTS, 32, 26, 29, 20])
+    first = build_segments(strokes, ChanParams())[0]
+    assert first.confirmed
+    assert (first.end_price, first.end_index) == (32, 7)
 
 
 # ================================================================
@@ -1306,3 +1383,55 @@ def test_analyze_attaches_stroke_volume() -> None:
     no_vol = analyze(bars.drop("volume"), ChanParams(price_mode="raw"))
     assert any("volume_missing" in w for w in no_vol.warnings)
     assert all(x.volume == 0.0 for x in no_vol.strokes)
+
+
+def test_nonstandard_segment_split_at_inner_extreme() -> None:
+    """非标准拆分 (默认关闭): 上行线段终点不是段内最高点 → 在最高点、其后最低点处拆三段。"""
+    from app.custom.chan.core import Segment, _split_nonstandard
+
+    points = [10, 13, 11, 20, 15, 17, 12, 14, 13, 16]  # 9 笔, 最高 20 在第 3 点, 终点 16
+    strokes = _strokes_from_points(points)
+    seg = Segment(
+        direction="up", start_price=10, end_price=16,
+        start_date=strokes[0].start.date, end_date=strokes[-1].end.date,
+        start_index=0, end_index=9, stroke_count=10, confirmed_date=strokes[-1].confirmed_date,
+    )
+    params = ChanParams(segment_split_nonstandard=True)
+    pieces = _split_nonstandard(strokes, seg, params)
+    assert [(p.direction, p.start_price, p.end_price) for p in pieces] == [
+        ("up", 10, 20), ("down", 20, 12), ("up", 12, 16),
+    ]
+    assert all(p.confirmed_date == seg.confirmed_date for p in pieces)
+    # 默认关闭: build_segments 不拆
+    assert ChanParams().segment_split_nonstandard is False
+
+
+def test_segment_requires_positive_width_overlap_of_first_three_strokes() -> None:
+    """前三笔只在一个价位相触 (共同区间宽度为零) 不能起段 (Struct Guide §2 例子)。"""
+    assert build_segments(_strokes_from_points([10, 18, 8, 10]), ChanParams()) == []
+    segs = build_segments(_strokes_from_points([10, 18, 12, 20]), ChanParams())
+    assert [(g.direction, g.start_price, g.confirmed) for g in segs] == [("up", 10, False)]
+
+
+def test_second_sequence_fractal_on_same_stroke_that_exceeds_peak_still_confirms() -> None:
+    """有缺口: 同一笔既完成第二序列底分型又越过候选顶 30, 线段仍结束在 30。"""
+    strokes = _strokes_from_points([0, 10, 5, 30, 20, 25, 15, 24, 18, 31])
+    segs = build_segments(strokes, ChanParams())
+    assert [(g.direction, g.start_price, g.end_price, g.confirmed) for g in segs] == [
+        ("up", 0, 30, True), ("down", 30, 15, True), ("up", 15, 31, False),
+    ]
+
+
+def test_feature_inclusion_uses_local_direction() -> None:
+    """特征序列包含处理按局部方向 (P→A), 不固定跟随线段方向。
+
+    上行线段的向下笔元素 P=[21,25], A=[10,20], B=[12,18]: P→A 高低点都降低 →
+    局部向下, A、B 合成 [10,18] (固定取高高会得到 [12,20])。
+    """
+    from app.custom.chan.core import _push_feature
+
+    seq: list = []
+    for j, pts in enumerate([(25, 21), (20, 10), (18, 12)]):
+        stroke = _strokes_from_points([pts[0], pts[1]])[0]
+        _push_feature(seq, stroke, j, initial_up=True, keep_boundary=False)
+    assert [(e.high, e.low) for e in seq] == [(25, 21), (18, 10)]

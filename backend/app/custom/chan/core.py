@@ -94,6 +94,11 @@ class ChanParams:
     #   "strict"  = 严格原文版: 中间元素的高点与低点**同时**最极端;
     #   "extreme" = 实务通行版: 只比较与线段同向的那个极值 (顶分型只比高点)。
     feature_fractal_mode: Literal["strict", "extreme"] = "extreme"
+    # 非标准线段拆分 (参考 chanlun-pro「线段划分: 非标准」, 默认关闭):
+    # 已确认线段的起点或终点不是段内最高/最低点时, 在段内极值处拆成三段;
+    # 只处理笔数 >= segment_split_min_strokes 的线段, 拆出的每段至少 3 笔。
+    segment_split_nonstandard: bool = False
+    segment_split_min_strokes: int = 9
 
     # ── 分型细节 (§4.2) ───────────────────────────────────────────
     require_follow_through: bool = False
@@ -122,6 +127,8 @@ class ChanParams:
             raise ValueError("min_segments_per_pivot 至少为 3 (段中枢需三个次级别走势)")
         if self.min_strokes_per_segment < 3:
             raise ValueError("min_strokes_per_segment 至少为 3")
+        if self.segment_split_min_strokes < 9:
+            raise ValueError("segment_split_min_strokes 至少为 9 (拆成三段, 每段至少 3 笔)")
         if self.strength_scale <= 0:
             raise ValueError("strength_scale 必须为正")
 
@@ -894,11 +901,16 @@ def _trailing_segment(
 
 
 def build_segments(strokes: Sequence[Stroke], params: ChanParams) -> list[Segment]:
-    """由笔构成线段 (特征序列分型 + 第一元素破坏确认)。
+    """由笔构成线段 (缠论原文标准做法, 2026-11-30 取代「第一元素破坏确认」)。
 
-    上行线段: 特征序列取向下笔; 元素高点 = 该笔起点(顶)价, 低点 = 该笔终点(底)价。
-    特征序列出现顶分型后, 需后续向上笔突破该顶分型**第一元素**的高点,
-    线段才算结束 (缠论"特征序列分型被破坏"确认)。
+    0. 起始检查: 前三笔须有正宽度共同区间 (见 ``_first_three_overlap``);
+    1. 特征序列: 上行线段取向下笔, 下行线段取向上笔, 元素区间 = 笔的高低点;
+    2. 包含处理: 按时间从左到右, 按局部方向合并 (见 ``_push_feature``), 合并后继续与下一元素比较;
+    3. 找分型: 上行线段找顶分型, 下行线段找底分型 (第三元素出现即判定, 不回溯);
+    4. 第一种情况 (第一、二元素间无缺口): 分型成立, 线段即在分型极值处结束;
+       第二种情况 (有缺口, 上行线段 = 第一元素高点 < 第二元素低点): 还需从极值点
+       开始的第二特征序列 (反向段的特征序列) 出现反向分型才确认; 在此之前价格越过
+       极值点则该分型作废, 线段延续。
     """
     segments: list[Segment] = []
     n = len(strokes)
@@ -906,69 +918,28 @@ def build_segments(strokes: Sequence[Stroke], params: ChanParams) -> list[Segmen
         return segments
 
     i = 0
+    # 第一段: 从第 1 笔起往后找, 第一个满足「前三笔有正宽度共同区间」的位置才作为起点
+    while i + 3 <= n and not _first_three_overlap(strokes, i):
+        i += 1
     while i < n - 1:
         seg_dir = strokes[i].direction
-        # 特征序列元素: 与线段方向相反的笔
-        elems = [j for j in range(i + 1, n) if strokes[j].direction != seg_dir]
-        end_stroke: int | None = None
-        for k in range(1, len(elems) - 1):
-            a, b, c = elems[k - 1], elems[k], elems[k + 1]
-            if seg_dir == "up":
-                # 上行线段: 元素为向下笔, 顶分型比高点 (严格版还要比低点)
-                formed = (
-                    strokes[b].start.price > strokes[a].start.price
-                    and strokes[b].start.price > strokes[c].start.price
-                )
-                if params.feature_fractal_mode == "strict":
-                    formed = formed and (
-                        strokes[b].end.price > strokes[a].end.price
-                        and strokes[b].end.price > strokes[c].end.price
-                    )
-            else:
-                # 下行线段: 元素为向上笔, 底分型比低点 (严格版还要比高点)
-                formed = (
-                    strokes[b].start.price < strokes[a].start.price
-                    and strokes[b].start.price < strokes[c].start.price
-                )
-                if params.feature_fractal_mode == "strict":
-                    formed = formed and (
-                        strokes[b].end.price < strokes[a].end.price
-                        and strokes[b].end.price < strokes[c].end.price
-                    )
-            if not formed:
-                continue
-            nxt = b + 1
-            if nxt >= n:
-                break
-            # 确认: 特征序列分型的**第一元素**被后续笔破坏
-            # (元素 a 的极值 = 该笔的起点价: 上行线段取顶, 下行线段取底)
-            if seg_dir == "up":
-                confirmed = strokes[nxt].end.price > strokes[a].start.price
-            else:
-                confirmed = strokes[nxt].end.price < strokes[a].start.price
-            if confirmed:
-                end_stroke = b
-                # 成段要用到特征序列第三元素 c 与破坏笔 nxt, 取二者中较晚的确认日;
-                # 用 b 自己的确认日会让线段 (及依赖它的段背驰) 提前"确认"。
-                confirm_date = max(strokes[c].confirmed_date, strokes[nxt].confirmed_date)
-                break
-
-        if end_stroke is None:
-            # 末段尚未被破坏确认 → 显式输出「延伸中」的未确认线段 (confirmed=False),
+        # 已有线段后, 下一段必须从共同端点接上, 不跳笔另起。前三笔不重叠时该起点
+        # 的任何结束候选都过不了整体校验, 只能按未确认末段输出 (抽样 1324 段中 0 例)。
+        found = (
+            _find_segment_end(strokes, i, seg_dir, params)
+            if _first_three_overlap(strokes, i)
+            else None
+        )
+        if found is None:
+            # 末段尚未确认 → 显式输出「延伸中」的未确认线段 (confirmed=False),
             # 而不是静默丢弃 (静默丢弃会让图上线段只画到全图中段, 看着像算法后半段失效)。
             trailing = _trailing_segment(strokes, i, seg_dir, params)
             if trailing is not None:
                 segments.append(trailing)
             break
+        end_stroke, confirm_date = found
         stroke_count = end_stroke - i + 1
-        if stroke_count < params.min_strokes_per_segment:
-            # 线段笔数不足 → 该段不成立; 其后的笔同样处于「尚未成段」状态
-            trailing = _trailing_segment(strokes, i, seg_dir, params)
-            if trailing is not None:
-                segments.append(trailing)
-            break
-
-        # 线段终点 = 特征序列分型元素的极值点:
+        # 线段终点 = 特征序列分型的极值点:
         #   上行线段 → 向下笔的起点(顶); 下行线段 → 向上笔的起点(底)
         end_price = strokes[end_stroke].start.price
         end_date = strokes[end_stroke].start.date
@@ -990,7 +961,243 @@ def build_segments(strokes: Sequence[Stroke], params: ChanParams) -> list[Segmen
         )
         i = end_stroke
 
+    if params.segment_split_nonstandard:
+        segments = [
+            piece
+            for seg in segments
+            for piece in (_split_nonstandard(strokes, seg, params) if seg.confirmed else [seg])
+        ]
     return segments
+
+
+def _split_nonstandard(
+    strokes: Sequence[Stroke], seg: Segment, params: ChanParams
+) -> list[Segment]:
+    """非标准线段拆分 (参考 chanlun-pro「线段划分: 非标准」)。
+
+    已确认线段的笔为 ``strokes[start_index:end_index]``, 端点价依次为
+    各笔起点价 + 末笔终点价。以上行线段为例:
+
+    - 终点不是段内最高点: 在最高点 H、H 之后的最低点 L 处拆成 起点→H↑、H→L↓、L→终点↑;
+    - 起点不是段内最低点: 在最低点 L、L 之前的最高点 H 处拆成 起点→H↑、H→L↓、L→终点↑。
+
+    拆出的任一段不足 3 笔就不拆; 拆出的段若仍有 ``segment_split_min_strokes``
+    笔以上则递归检查。拆出的段沿用原线段的确认日 (原线段确认时才能知道要拆),
+    不重新做特征序列确认。下行线段镜像。
+    """
+    i, j = seg.start_index, seg.end_index
+    m = j - i  # 段内笔数
+    if m < params.segment_split_min_strokes:
+        return [seg]
+    pts = [strokes[i + k].start.price for k in range(m)] + [strokes[j - 1].end.price]
+    up = seg.direction == "up"
+
+    def best(lo: int, hi: int, want_max: bool) -> int:
+        """pts[lo:hi] 中最高 (或最低) 点的位置, 并列取最早。"""
+        rng = range(lo, hi)
+        return max(rng, key=lambda k: (pts[k], -k)) if want_max else min(rng, key=lambda k: (pts[k], k))
+
+    top = best(0, m + 1, want_max=up)      # 同向极值 (上行线段 = 最高点)
+    bottom = best(0, m + 1, want_max=not up)  # 反向极值 (上行线段 = 最低点)
+    if top != m:
+        a = top
+        b = best(top + 1, m + 1, want_max=not up)
+    elif bottom != 0:
+        b = bottom
+        a = best(0, bottom, want_max=up)
+    else:
+        return [seg]
+    if min(a, b - a, m - b) < 3:
+        return [seg]
+
+    def piece(lo: int, hi: int, direction: Literal["up", "down"]) -> Segment:
+        s0, s1 = strokes[i + lo], strokes[i + hi - 1]
+        return Segment(
+            direction=direction,
+            start_price=s0.start.price,
+            end_price=s1.end.price,
+            start_date=s0.start.date,
+            end_date=s1.end.date,
+            start_index=i + lo,
+            end_index=i + hi,
+            stroke_count=hi - lo + 1,
+            confirmed_date=seg.confirmed_date,
+            level=seg.level,
+            k_count=s1.end.bar_index - s0.start.bar_index + 1,
+        )
+
+    rev: Literal["up", "down"] = "down" if up else "up"
+    out: list[Segment] = []
+    for lo, hi, d in ((0, a, seg.direction), (a, b, rev), (b, m, seg.direction)):
+        out.extend(_split_nonstandard(strokes, piece(lo, hi, d), params))
+    return out
+
+
+def _first_three_overlap(strokes: Sequence[Stroke], start: int) -> bool:
+    """从第 ``start`` 笔起的三笔是否有**正宽度**共同区间 (只在一个价位相触不算)。"""
+    if start + 3 > len(strokes):
+        return False
+    trio = strokes[start : start + 3]
+    lo = max(min(s.start.price, s.end.price) for s in trio)
+    hi = min(max(s.start.price, s.end.price) for s in trio)
+    return hi > lo
+
+
+@dataclass
+class _FeatureElement:
+    """特征序列元素 (可能由多笔包含合并而成)。
+
+    ``high_stroke`` / ``low_stroke``: 合并后的高点、低点各自来自哪一笔
+    (相等时保留较早的笔)。分型极值点 = 对应来源笔的端点。
+    """
+
+    high: float
+    low: float
+    high_stroke: int
+    low_stroke: int
+
+
+def _feature_fractal_at(
+    seq: Sequence[_FeatureElement], up: bool, params: ChanParams
+) -> bool:
+    """``seq`` 末三个元素是否构成分型 (``up``: 找顶分型; 否则找底分型)。"""
+    a, b, c = seq[-3], seq[-2], seq[-1]
+    if up:
+        formed = b.high > a.high and b.high > c.high
+        if params.feature_fractal_mode == "strict":
+            formed = formed and b.low > a.low and b.low > c.low
+    else:
+        formed = b.low < a.low and b.low < c.low
+        if params.feature_fractal_mode == "strict":
+            formed = formed and b.high < a.high and b.high < c.high
+    return formed
+
+
+def _push_feature(
+    seq: list[_FeatureElement],
+    stroke: Stroke,
+    j: int,
+    initial_up: bool,
+    keep_boundary: bool,
+) -> bool:
+    """把第 ``j`` 笔作为特征序列元素加入 ``seq``, 与末元素有包含关系时合并。
+
+    合并方向按**局部方向** (对齐 Struct Guide): 看被合并元素 A (= 末元素) 之前的
+    非包含元素 P, P→A 高低点都抬高 → 取高高, 都降低 → 取低低; 序列开头没有 P
+    时沿用 ``initial_up`` (True = 高高)。相等算包含, 极值来源相等时保留较早的笔。
+
+    ``keep_boundary`` (只用于第一特征序列, 分型第一、二元素之间不跨界合并):
+    新元素包含末元素且在分型方向上创出新极值 (``initial_up``: 高点更高) 时, 它从
+    新的假设转折点出发, 单独成为新元素, 不向前合并。否则第一元素会被吞掉, 分型
+    永远凑不齐三个元素 (如 601318.SH 2024-05-20 起的下行段, 40.31 处的底分型)。
+
+    返回 True 表示新增了一个元素 (只有新增元素时才可能出现新的分型)。
+    """
+    hi = max(stroke.start.price, stroke.end.price)
+    lo = min(stroke.start.price, stroke.end.price)
+    if seq:
+        last = seq[-1]
+        contains = (hi <= last.high and lo >= last.low) or (hi >= last.high and lo <= last.low)
+        new_extreme = hi > last.high if initial_up else lo < last.low
+        if contains and not (keep_boundary and new_extreme):
+            up = initial_up
+            if len(seq) >= 2:
+                prev = seq[-2]
+                if last.high > prev.high and last.low > prev.low:
+                    up = True
+                elif last.high < prev.high and last.low < prev.low:
+                    up = False
+            if up:
+                h, hs = (hi, j) if hi > last.high else (last.high, last.high_stroke)
+                low_v, ls = (lo, j) if lo > last.low else (last.low, last.low_stroke)
+            else:
+                h, hs = (hi, j) if hi < last.high else (last.high, last.high_stroke)
+                low_v, ls = (lo, j) if lo < last.low else (last.low, last.low_stroke)
+            seq[-1] = _FeatureElement(h, low_v, hs, ls)
+            return False
+    seq.append(_FeatureElement(hi, lo, j, j))
+    return True
+
+
+def _second_sequence_status(
+    strokes: Sequence[Stroke],
+    peak: int,
+    seg_dir: Literal["up", "down"],
+    params: ChanParams,
+) -> tuple[Literal["confirmed", "void", "pending"], str | None]:
+    """第二种情况: 检查从极值点开始的第二特征序列。
+
+    第二特征序列 = 反向线段的特征序列, 即极值点之后与原线段**同向**的笔;
+    上行线段的极值是顶, 第二序列找底分型 (不再区分有无缺口)。包含处理按局部
+    方向, 起始方向取低低; 不做第一序列的分界限制。
+
+    - ``confirmed``: 第二序列出现反向分型 → 原线段在极值点结束, 附确认日;
+      **同一笔既完成分型又越过极值点, 仍算确认** (分型先于越过判定);
+    - ``void``: 分型出现前价格**严格**越过极值点 → 原特征序列分型作废, 原线段延续;
+    - ``pending``: 数据走完两者都没发生 → 原线段尚未确认。
+    """
+    up = seg_dir == "up"
+    peak_price = strokes[peak].start.price
+    seq: list[_FeatureElement] = []
+    for j in range(peak + 1, len(strokes)):
+        s = strokes[j]
+        if s.direction != seg_dir:
+            continue
+        appended = _push_feature(seq, s, j, initial_up=not up, keep_boundary=False)
+        if appended and len(seq) >= 3 and _feature_fractal_at(seq, up=not up, params=params):
+            return "confirmed", s.confirmed_date
+        if (up and s.end.price > peak_price) or (not up and s.end.price < peak_price):
+            return "void", None
+    return "pending", None
+
+
+def _find_segment_end(
+    strokes: Sequence[Stroke],
+    start: int,
+    seg_dir: Literal["up", "down"],
+    params: ChanParams,
+) -> tuple[int, str] | None:
+    """从第 ``start`` 笔开始的线段, 找它被确认的结束点。
+
+    返回 ``(end_stroke, confirmed_date)``: ``end_stroke`` 是从线段终点 (极值点)
+    出发的那一笔, 即下一段的首笔; 未确认时返回 None。
+
+    候选结束点还须通过整体校验: 段内至少 ``min_strokes_per_segment`` 笔, 且结束价
+    越过起点价 (上行段终点高于起点, 下行段低于起点); 不通过就放弃该候选继续往后找。
+    有缺口的候选在等待第二序列期间, 不采用更晚的候选 (更晚候选的极值不如它,
+    采用会让终点不是段内极值; 「改用更早结束点」属于会改写历史的规则, 未实现)。
+    """
+    up = seg_dir == "up"
+    start_price = strokes[start].start.price
+    seq: list[_FeatureElement] = []
+    for j in range(start + 1, len(strokes)):
+        s = strokes[j]
+        if s.direction == seg_dir:
+            continue
+        if not _push_feature(seq, s, j, initial_up=up, keep_boundary=True) or len(seq) < 3:
+            continue
+        if not _feature_fractal_at(seq, up=up, params=params):
+            continue
+        first, second = seq[-3], seq[-2]
+        # 极值点 = F2 极值的真实来源笔的起点 (上行段: 高点来源向下笔的起点顶)
+        peak = second.high_stroke if up else second.low_stroke
+        if peak - start < params.min_strokes_per_segment:
+            continue
+        peak_price = strokes[peak].start.price
+        if (up and not peak_price > start_price) or (not up and not peak_price < start_price):
+            continue
+        # 缺口: 上行线段 = 第一元素高点 < 第二元素低点; 下行线段 = 第一元素低点 > 第二元素高点
+        has_gap = first.high < second.low if up else first.low > second.high
+        if not has_gap:
+            # 第一种情况: 分型成立即确认, 确认日 = 第三元素出现 (该笔走完) 的日期
+            return peak, s.confirmed_date
+        status, second_date = _second_sequence_status(strokes, peak, seg_dir, params)
+        if status == "confirmed" and second_date is not None:
+            return peak, max(s.confirmed_date, second_date)
+        if status == "pending":
+            return None
+        # void: 价格越过极值点, 该分型作废, 继续处理后续特征序列元素
+    return None
 
 
 # ================================================================
