@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import { AlertTriangle, GitBranch, Layers, Loader2, Target, TriangleAlert } from 'lucide-react'
@@ -8,10 +8,11 @@ import { StockFinancialSearch } from '@/components/financials/StockFinancialSear
 import {
   EChartsCandlestick,
   type ChanChartOverlay,
+  type ChartNestedBand,
   type ChartMarker,
   type OHLC,
 } from '@/components/EChartsCandlestick'
-import { api, type ChanLevel } from '@/lib/api'
+import { api, type ChanLevel, type ChanNestedNode } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 
 /** 日历日 ≈ 交易日 × 1.45 —— 后端按交易日裁剪, 前端按日历日取窗口, 这里留一点缓冲 */
@@ -70,6 +71,60 @@ function resampleOhlc(rows: OHLC[], level: ChanLevel): OHLC[] {
     }
   }
   return out
+}
+
+const LEVEL_TIER: Record<ChanLevel, number> = { '1M': 0, '1w': 1, '1d': 2 }
+
+/** 区间套节点的一句话标签: 「周·趋势底背」 */
+function nestedLabel(n: ChanNestedNode): string {
+  const lv = LEVEL_LABEL[n.level].slice(0, 1)
+  const scope = n.scope === 'trend' ? '趋势' : '盘整'
+  return `${lv}·${scope}${n.direction === 'down' ? '底' : '顶'}背`
+}
+
+/** 展开链条为色带 (只取与当前图有交集的), 父节点先于子节点 —— 月线最淡在底层 */
+function flattenBands(nodes: ChanNestedNode[], from: string | undefined): ChartNestedBand[] {
+  const out: ChartNestedBand[] = []
+  const walk = (n: ChanNestedNode) => {
+    if (!from || n.end_date >= from) {
+      out.push({
+        startDate: from && n.start_date < from ? from : n.start_date,
+        endDate: n.end_date,
+        tier: LEVEL_TIER[n.level],
+        label: nestedLabel(n),
+      })
+    }
+    n.children.forEach(walk)
+  }
+  nodes.forEach(walk)
+  return out
+}
+
+/**
+ * 把起点在图左沿 ``from`` 之前的笔截到左沿: 左沿价格按日历时间在笔上线性插值,
+ * 截断后的线与完整笔重合。终点在左沿之前的笔丢弃。
+ */
+function clipStroke(
+  s: { start_date: string; start_price: number; end_date: string; end_price: number; direction: 'up' | 'down'; confirmed?: boolean },
+  from: string | undefined,
+) {
+  if (from && s.end_date < from) return null
+  const clipped = !!from && s.start_date < from
+  let startPrice = s.start_price
+  if (clipped) {
+    const t0 = Date.parse(s.start_date)
+    const t1 = Date.parse(s.end_date)
+    const r = t1 > t0 ? (Date.parse(from!) - t0) / (t1 - t0) : 1
+    startPrice = s.start_price + (s.end_price - s.start_price) * r
+  }
+  return {
+    startDate: clipped ? from! : s.start_date,
+    startPrice,
+    endDate: s.end_date,
+    endPrice: s.end_price,
+    direction: s.direction,
+    confirmed: s.confirmed,
+  }
 }
 
 const PRICE_MODE_OPTIONS = [
@@ -132,6 +187,9 @@ export function ChanPage() {
   const [priceMode, setPriceMode] = useState<PriceMode>('qfq')
   const [level, setLevel] = useState<ChanLevel>('1d')
   const isDaily = level === '1d'
+  // 区间套开关: 只在日线级别可用 (色带、高级别笔叠加在日线图上)
+  const [nestedOn, setNestedOn] = useState(false)
+  const showNested = nestedOn && isDaily
 
   // URL 变化 (从选股页跳转) 时同步标的
   useEffect(() => {
@@ -161,6 +219,14 @@ export function ChanPage() {
     queryFn: () =>
       api.chanStructure(symbol, days, priceMode, undefined, 'structure,signals,divergences', level),
     enabled: !!symbol,
+    staleTime: 60_000,
+    retry: false,
+  })
+
+  const nested = useQuery({
+    queryKey: QK.chanNested(symbol, days, priceMode),
+    queryFn: () => api.chanNested(symbol, days, priceMode),
+    enabled: !!symbol && showNested,
     staleTime: 60_000,
     retry: false,
   })
@@ -206,7 +272,16 @@ export function ChanPage() {
   const overlay: ChanChartOverlay | undefined = useMemo(() => {
     const data = chan.data
     if (!data) return undefined
+    const nd = showNested ? nested.data : undefined
+    const from = data.dates?.[0]
+    const higherStrokes = nd
+      ? (['1M', '1w'] as const).flatMap(lv =>
+          (nd.higher_strokes[lv] ?? []).flatMap(s => clipStroke(s, from) ?? []),
+        )
+      : undefined
     return {
+      higherStrokes,
+      nestedBands: nd ? flattenBands(nd.chains, from) : undefined,
       strokes: (data.strokes ?? []).map(s => ({
         startDate: s.start_date,
         startPrice: s.start_price,
@@ -265,7 +340,7 @@ export function ChanPage() {
           diverged: d.diverged,
         })),
     }
-  }, [chan.data])
+  }, [chan.data, nested.data, showNested])
 
   // 买卖点文字错位排版 (通达信口径):
   //   买 一买 LOW×0.975 / 二买 ×0.985 / 三买 ×0.995
@@ -313,6 +388,12 @@ export function ChanPage() {
             <span className="flex items-center gap-1"><i className="inline-block w-3 h-0 border-t border-dashed border-violet-500/70" />中轴</span>
             <span className="flex items-center gap-1"><i className="inline-block w-2 h-2 rotate-45 bg-[#FACC15]" />背驰</span>
             <span className="flex items-center gap-1"><i className="inline-block w-2 h-2 rounded-full bg-[#FB923C]" />段背驰</span>
+            {showNested && (
+              <>
+                <span className="flex items-center gap-1"><i className="inline-block w-3 h-[5px] bg-[#C74040]/30" />高级别笔</span>
+                <span className="flex items-center gap-1"><i className="inline-block w-3 h-2 bg-[#FACC15]/20 border border-[#FACC15]/40" />区间套</span>
+              </>
+            )}
           </div>
         }
       />
@@ -349,6 +430,19 @@ export function ChanPage() {
               </button>
             ))}
           </div>
+          <button
+            type="button"
+            onClick={() => setNestedOn(v => !v)}
+            disabled={!isDaily}
+            title={isDaily ? '月线 → 周线 → 日线 逐级套背驰, 叠加在日线图上' : '区间套只在日线级别显示'}
+            className={`px-2 py-1 rounded-btn text-xs transition-colors border ${
+              showNested
+                ? 'bg-amber-400/[0.12] text-amber-300 border-amber-400/30'
+                : 'text-secondary hover:bg-elevated border-transparent'
+            } ${isDaily ? '' : 'opacity-40 cursor-not-allowed'}`}
+          >
+            区间套
+          </button>
           <div className={`flex items-center gap-1 ${isDaily ? '' : 'opacity-40 pointer-events-none'}`}
                title={isDaily ? undefined : '周线 / 月线取全部历史, 不按日数裁剪'}>
             <span className="text-[10px] text-muted">{isDaily ? '周期' : '全部历史'}</span>
@@ -433,6 +527,14 @@ export function ChanPage() {
 
           {/* 右栏: 摘要 + 中枢 + 买卖点 */}
           <div className="space-y-3">
+            {showNested && (
+              <NestedPanel
+                loading={nested.isLoading}
+                error={nested.error instanceof Error ? nested.error.message : null}
+                chains={nested.data?.chains ?? []}
+                levels={nested.data?.levels}
+              />
+            )}
             <div className="rounded-card border border-border bg-elevated/30 p-3 space-y-2">
               <div className="flex items-center gap-2 text-xs text-muted">
                 <Target className="h-3.5 w-3.5" />
@@ -639,6 +741,66 @@ function Stat({ label, value }: { label: string; value: string }) {
     <div className="flex items-baseline justify-between gap-2">
       <dt className="text-muted">{label}</dt>
       <dd className="font-mono">{value}</dd>
+    </div>
+  )
+}
+
+
+/** 区间套链条列表: 只列套到次级别的链 (深度 ≥ 2), 最近的在前; 节点注明趋势 / 盘整 */
+function NestedPanel({
+  loading,
+  error,
+  chains,
+  levels,
+}: {
+  loading: boolean
+  error: string | null
+  chains: ChanNestedNode[]
+  levels?: Partial<Record<ChanLevel, { status: string; bar_count?: number; first_date?: string | null }>>
+}) {
+  const nestedChains = chains.filter(c => c.depth >= 2).slice().reverse()
+  const single = chains.length - nestedChains.length
+  const renderNode = (n: ChanNestedNode, indent: number): ReactNode => (
+    <div key={`${n.level}-${n.stroke_index}-${indent}`}>
+      <div className="text-[11px] flex items-baseline gap-2" style={{ paddingLeft: indent * 12 }}>
+        <span className={n.scope === 'trend' ? 'text-[#FACC15]' : 'text-muted'}>{nestedLabel(n)}</span>
+        <span className="font-mono text-muted">{n.start_date.slice(2)} ~ {n.end_date.slice(2)}</span>
+        {!n.next_level_covered && n.children.length === 0 && n.level !== '1d' && (
+          <span className="text-[10px] text-muted">次级别无样本</span>
+        )}
+      </div>
+      {n.children.map(c => renderNode(c, indent + 1))}
+    </div>
+  )
+  return (
+    <div className="rounded-card border border-amber-400/30 bg-elevated/30 p-3">
+      <div className="flex items-center gap-2 text-xs text-amber-300 mb-2">
+        <Layers className="h-3.5 w-3.5" />
+        区间套 ({nestedChains.length})
+      </div>
+      {loading ? (
+        <div className="flex items-center gap-2 text-[11px] text-muted">
+          <Loader2 className="h-3 w-3 animate-spin" />计算月线 / 周线 / 日线…
+        </div>
+      ) : error ? (
+        <div className="text-[11px] text-[#E8A33D] break-words">{error}</div>
+      ) : nestedChains.length === 0 ? (
+        <div className="text-[11px] text-muted">没有套到次级别的背驰链</div>
+      ) : (
+        <div className="space-y-2 max-h-72 overflow-y-auto">
+          {nestedChains.map(c => (
+            <div key={`${c.level}-${c.stroke_index}`} className="border-t border-border/60 pt-1 first:border-t-0 first:pt-0">
+              {renderNode(c, 0)}
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="mt-2 text-[10px] text-muted leading-relaxed">
+        区间 = 高级别背驰笔的起点 ~ 终点; 次级别同方向背驰笔的终点落在区间内即套上。
+        另有 {single} 个未套到次级别的周 / 月线背驰。
+        {levels?.['1d']?.first_date && <> 日线样本自 {levels['1d'].first_date} 起。</>}
+        只作展示, 不进选股与信号。
+      </div>
     </div>
   )
 }

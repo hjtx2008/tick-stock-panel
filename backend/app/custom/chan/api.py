@@ -23,6 +23,7 @@ from app.custom.chan.core import (
     ChanStructure,
     analyze_level,
 )
+from app.custom.chan.nested import NESTED_LEVELS, NestedNode, build_nested
 from app.custom.chan.screener import (
     ChanScreenConditions,
     ChanScreenQuery,
@@ -323,6 +324,81 @@ def get_structure(
     if len(structure.dates) < _MIN_BARS:
         payload["summary"]["status"] = "insufficient_data"
     return payload
+
+
+def _nested_node_payload(node: NestedNode) -> dict:
+    return {
+        "level": node.level.value,
+        "direction": node.direction,
+        "scope": node.scope,
+        "stroke_index": node.stroke_index,
+        "start_date": node.start_date,
+        "end_date": node.end_date,
+        "start_price": round(node.start_price, 6),
+        "end_price": round(node.end_price, 6),
+        "depth": node.depth(),
+        "next_level_covered": node.next_level_covered,
+        "children": [_nested_node_payload(c) for c in node.children],
+    }
+
+
+@router.get("/nested")
+def get_nested(
+    symbol: str = Query(..., min_length=4, max_length=16),
+    days: int = Query(250, ge=30, le=_MAX_DAYS),
+    price_mode: str = Query("qfq"),
+) -> dict:
+    """区间套: 月线 → 周线 → 日线 逐级套背驰 (只展示, 不进选股与信号)。
+
+    周线、月线取全部历史; 日线取最近 ``days`` 个交易日 (与日线结构页同一窗口)。
+    ``higher_strokes`` 供日线图叠加高级别笔; ``chains`` 为各条链的根节点。
+    """
+    if price_mode not in ("qfq", "raw", "hfq"):
+        raise HTTPException(status_code=400, detail=f"未知 price_mode: {price_mode}")
+
+    repo = _repository()
+    full, asset_type = _load_bars(repo, symbol, None)
+    factors = _load_factors(repo, symbol, asset_type)
+    # 日线窗口与日线结构页同口径 (全市场最近 days 个交易日); 从全量历史里切, 不再二次扫盘
+    window = market_window_dates(repo.store.data_dir / "kline_daily_enriched", days)
+    daily = (
+        full.filter(pl.col("date").cast(pl.Utf8) >= window[0]) if window else full.tail(days)
+    )
+
+    structures: dict[ChanLevel, ChanStructure] = {}
+    summary: dict[str, dict] = {}
+    for lv in NESTED_LEVELS:
+        params = ChanParams(level=lv, price_mode=price_mode)  # type: ignore[arg-type]
+        try:
+            st = analyze_level(daily if lv == ChanLevel.DAY else full, params,
+                               factors=factors, symbol=symbol)
+        except ValueError as exc:
+            summary[lv.value] = {"status": "insufficient_data", "detail": str(exc)}
+            continue
+        structures[lv] = st
+        summary[lv.value] = {
+            "status": "ok" if st.strokes else "insufficient_data",
+            "bar_count": len(st.dates),
+            "first_date": st.dates[0] if st.dates else None,
+            "last_date": st.dates[-1] if st.dates else None,
+            "stroke_count": len(st.strokes),
+            "divergence_count": sum(1 for d in st.divergences if d.diverged),
+        }
+
+    chains = build_nested(structures)
+    return {
+        "symbol": symbol,
+        "asset_type": asset_type,
+        "price_mode": price_mode,
+        "days": days,
+        "levels": summary,
+        "higher_strokes": {
+            lv.value: [_stroke_payload(s) for s in structures[lv].strokes]
+            for lv in (ChanLevel.MONTH, ChanLevel.WEEK)
+            if lv in structures
+        },
+        "chains": [_nested_node_payload(n) for n in chains],
+    }
 
 
 # ================================================================

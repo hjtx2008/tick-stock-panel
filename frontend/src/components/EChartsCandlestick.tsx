@@ -101,8 +101,21 @@ export interface ChartDivergence {
   diverged: boolean
 }
 
+/** 区间套区间: 某级别背驰笔的时间区间 (竖向色带, 级别越高越淡越宽) */
+export interface ChartNestedBand {
+  startDate: string
+  endDate: string
+  /** 0 = 月线, 1 = 周线, 2 = 日线 —— 决定颜色深浅 */
+  tier: number
+  label: string
+}
+
 /** 缠论叠加层: 笔(细) / 线段(粗) / 中枢(矩形) / 分型(点) / 背驰(标记) */
 export interface ChanChartOverlay {
+  /** 高级别的笔 (叠加在低级别图上, 更粗的半透明线) */
+  higherStrokes?: ChartStroke[]
+  /** 区间套色带 */
+  nestedBands?: ChartNestedBand[]
   strokes?: ChartStroke[]
   segments?: ChartStroke[]
   pivots?: ChartPivot[]
@@ -743,6 +756,51 @@ function buildOption(
   }
   for (const s of chan.strokes ?? []) pushChanLine(s, 1, 0.75)
   for (const s of chan.segments ?? []) pushChanLine(s, 2.5, 0.95)
+
+  // 区间套: 高级别笔 (端点按最近交易日吸附, 周/月 K 日期是周期末日, 日线图上一定存在)
+  // 用宽而淡的线, 与本级别笔 / 线段区分
+  const snapDate = (d: string): string | null => {
+    if (dateIndexMap.has(d)) return d
+    // 不在样本内的端点 (如停牌日) 吸附到其后第一个交易日
+    const next = data.find(x => x.date >= d)
+    return next?.date ?? null
+  }
+  for (const s of chan.higherStrokes ?? []) {
+    const a = snapDate(s.startDate)
+    const b = snapDate(s.endDate)
+    if (!a || !b || a === b) continue
+    markLineData.push([
+      { xAxis: a, yAxis: s.startPrice },
+      {
+        xAxis: b, yAxis: s.endPrice, symbol: 'none',
+        lineStyle: { color: chanColor(s.direction), width: 5, opacity: 0.28 },
+        label: { show: false },
+      },
+    ])
+  }
+  // 区间套色带: 竖向全高, 月线最淡, 日线最深; 标签放顶部
+  const NESTED_FILL = ['rgba(250,204,21,0.06)', 'rgba(250,204,21,0.12)', 'rgba(250,204,21,0.22)']
+  for (const band of chan.nestedBands ?? []) {
+    const a = snapDate(band.startDate)
+    const b = snapDate(band.endDate)
+    if (!a || !b) continue
+    markAreaData.push([
+      {
+        name: band.label,
+        xAxis: a,
+        itemStyle: { color: NESTED_FILL[Math.min(band.tier, 2)] },
+        label: {
+          show: true,
+          position: 'insideTop',
+          distance: 4 + band.tier * 14,
+          color: '#FACC15',
+          fontSize: 9,
+          fontFamily: 'JetBrains Mono, monospace',
+        },
+      },
+      { xAxis: b },
+    ])
+  }
 
   // 中枢: 上下沿轨线 + 起止竖框 + 中轴虚线 (通达信画法)
   const PIVOT_LINE = 'rgba(139,92,246,0.75)'

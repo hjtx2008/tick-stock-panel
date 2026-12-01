@@ -123,6 +123,8 @@ export const QK = {
                            ['chan-kline', symbol, days] as const,
   chanKlineFull:       (symbol: string) =>
                            ['chan-kline-full', symbol] as const,
+  chanNested:          (symbol: string, days: number, priceMode: string) =>
+                           ['chan-nested', symbol, days, priceMode] as const,
   // 缠论选股 (后端扩展 chan.analysis) — 全市场扫描, 手动触发
   chanScreen:          (payload: unknown) => ['chan-screen', payload] as const,
 

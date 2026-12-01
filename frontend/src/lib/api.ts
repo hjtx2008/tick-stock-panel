@@ -399,6 +399,44 @@ export interface ChanSummary {
 /** 缠论级别: 日线 / 周线 / 月线 (周线、月线由日线先复权再合成, 取全部历史) */
 export type ChanLevel = '1d' | '1w' | '1M'
 
+/** 区间套链条节点: 某级别一笔已确认背驰的笔 (区间 = 该笔起点 ~ 终点) */
+export interface ChanNestedNode {
+  level: ChanLevel
+  direction: 'up' | 'down'
+  scope: 'trend' | 'consolidation'
+  stroke_index: number
+  start_date: string
+  end_date: string
+  start_price: number
+  end_price: number
+  /** 1 = 只有本级别, 2 = 套到次级别, 3 = 套到第三级 */
+  depth: number
+  /** 次级别样本是否覆盖本区间 (日线只取最近 N 日, 早期区间套不到日线) */
+  next_level_covered: boolean
+  children: ChanNestedNode[]
+}
+
+export interface ChanNestedLevelSummary {
+  status: 'ok' | 'insufficient_data'
+  bar_count?: number
+  first_date?: string | null
+  last_date?: string | null
+  stroke_count?: number
+  divergence_count?: number
+  detail?: string
+}
+
+export interface ChanNestedResponse {
+  symbol: string
+  asset_type: string
+  price_mode: string
+  days: number
+  levels: Partial<Record<ChanLevel, ChanNestedLevelSummary>>
+  /** 周线 / 月线的笔, 供日线图叠加 */
+  higher_strokes: Partial<Record<'1M' | '1w', ChanStroke[]>>
+  chains: ChanNestedNode[]
+}
+
 export interface ChanStructureResponse {
   symbol: string
   asset_type?: string
@@ -2484,6 +2522,11 @@ export const api = {
     if (adjAnchorDate) params.set('adj_anchor_date', adjAnchorDate)
     return request<ChanStructureResponse>(`/api/chan/structure?${params.toString()}`)
   },
+  /** 缠论区间套: 月线 → 周线 → 日线 逐级套背驰 (只展示) */
+  chanNested: (symbol: string, days = 250, priceMode: 'qfq' | 'raw' | 'hfq' = 'qfq') =>
+    request<ChanNestedResponse>(
+      `/api/chan/nested?${new URLSearchParams({ symbol, days: String(days), price_mode: priceMode }).toString()}`,
+    ),
   /** 缠论选股 (后端扩展 chan.analysis) —— 全市场扫描耗时数秒, 放宽超时 */
   chanScreen: (body: ChanScreenRequest) =>
     request<ChanScreenResponse>('/api/chan/screen', {

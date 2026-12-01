@@ -317,3 +317,15 @@ def test_unknown_level_returns_400(client: TestClient) -> None:
     resp = client.get("/api/chan/structure", params={"symbol": "000001.SZ", "level": "2w"})
     assert resp.status_code == 400
 
+
+def test_nested_endpoint_contract(client: TestClient) -> None:
+    resp = client.get("/api/chan/nested", params={"symbol": "000001.SZ", "days": 60})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert set(body["levels"]) <= {"1M", "1w", "1d"}
+    assert "1d" in body["levels"]
+    assert set(body["higher_strokes"]) <= {"1M", "1w"}
+    for chain in body["chains"]:
+        assert chain["level"] in ("1M", "1w")
+        assert chain["scope"] in ("trend", "consolidation")
+        assert chain["depth"] >= 1
