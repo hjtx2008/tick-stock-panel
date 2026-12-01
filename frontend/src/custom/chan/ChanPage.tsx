@@ -190,6 +190,12 @@ export function ChanPage() {
   // 区间套开关: 只在日线级别可用 (色带、高级别笔叠加在日线图上)
   const [nestedOn, setNestedOn] = useState(false)
   const showNested = nestedOn && isDaily
+  // 区间套呈现方式: overlay = 日线图叠加; linked = 周线图 + 日线图上下联动
+  const [nestedView, setNestedView] = useState<'overlay' | 'linked'>('overlay')
+  const linked = showNested && nestedView === 'linked'
+  // 联动的可见日期区间: 任一张图缩放 / 平移后写入, 另一张图据此对齐
+  const [linkRange, setLinkRange] = useState<{ start: string; end: string; from: 'week' | 'day' } | null>(null)
+  useEffect(() => { setLinkRange(null) }, [symbol, days, priceMode, linked])
 
   // URL 变化 (从选股页跳转) 时同步标的
   useEffect(() => {
@@ -274,7 +280,8 @@ export function ChanPage() {
     if (!data) return undefined
     const nd = showNested ? nested.data : undefined
     const from = data.dates?.[0]
-    const higherStrokes = nd
+    // 联动视图: 周线笔画在上方周线图里, 日线图只叠色带
+    const higherStrokes = nd && !linked
       ? (['1M', '1w'] as const).flatMap(lv =>
           (nd.higher_strokes[lv] ?? []).flatMap(s => clipStroke(s, from) ?? []),
         )
@@ -340,7 +347,7 @@ export function ChanPage() {
           diverged: d.diverged,
         })),
     }
-  }, [chan.data, nested.data, showNested])
+  }, [chan.data, nested.data, showNested, linked])
 
   // 买卖点文字错位排版 (通达信口径):
   //   买 一买 LOW×0.975 / 二买 ×0.985 / 三买 ×0.995
@@ -443,6 +450,25 @@ export function ChanPage() {
           >
             区间套
           </button>
+          {showNested && (
+            <div className="flex items-center gap-1">
+              {([['overlay', '叠加'], ['linked', '联动']] as const).map(([v, label]) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setNestedView(v)}
+                  title={v === 'overlay' ? '周 / 月线笔与区间色带叠加在日线图上' : '周线图与日线图上下排列, 缩放平移按日期同步'}
+                  className={`px-2 py-1 rounded-btn text-xs transition-colors border ${
+                    nestedView === v
+                      ? 'bg-amber-400/[0.12] text-amber-300 border-amber-400/30'
+                      : 'text-secondary hover:bg-elevated border-transparent'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           <div className={`flex items-center gap-1 ${isDaily ? '' : 'opacity-40 pointer-events-none'}`}
                title={isDaily ? undefined : '周线 / 月线取全部历史, 不按日数裁剪'}>
             <span className="text-[10px] text-muted">{isDaily ? '周期' : '全部历史'}</span>
@@ -483,14 +509,27 @@ export function ChanPage() {
         {/* 主体: 左图 + 右摘要 */}
         <div className="grid grid-cols-[1fr_320px] gap-4 items-start">
           <div className="min-w-0 rounded-card border border-border bg-elevated/30 p-3 relative">
+            {linked && (
+              <LinkedWeeklyChart
+                symbol={symbol}
+                priceMode={priceMode}
+                dailyFrom={chan.data?.dates?.[0]}
+                chains={nested.data?.chains ?? []}
+                syncRange={linkRange?.from === 'day' ? linkRange : null}
+                onRangeChange={(start, end) => setLinkRange({ start, end, from: 'week' })}
+              />
+            )}
+            {linked && <div className="text-[10px] text-muted px-1 pt-2 pb-1">日线 · 缩放 / 平移与上方周线图按日期同步</div>}
             {/* 图表容器常驻渲染 (铁律 #2): loading/empty 用覆盖层, 不做分支切换 */}
             <EChartsCandlestick
               data={ohlc}
               markers={markers}
               chanOverlay={overlay}
-              height={520}
+              height={linked ? 400 : 520}
               visibleBars="all"
               showMA={false}
+              syncRange={linked && linkRange?.from === 'week' ? linkRange : null}
+              onVisibleRangeChange={linked ? (start, end) => setLinkRange({ start, end, from: 'day' }) : undefined}
             />
             {!symbol && (
               <div className="absolute inset-0 grid place-items-center bg-base/70">
@@ -805,3 +844,104 @@ function NestedPanel({
   )
 }
 
+
+/**
+ * 联动视图上方的周线图: 只显示与日线样本同一时间段的周 K (更早的周线笔对日线无意义),
+ * 叠加周线笔、线段与区间色带 (月线色带 + 周线色带)。
+ * 周 K 的蜡烛与结构都复用周线级别的查询缓存 (切到周线级别时已取过就不重复请求)。
+ */
+function LinkedWeeklyChart({
+  symbol,
+  priceMode,
+  dailyFrom,
+  chains,
+  syncRange,
+  onRangeChange,
+}: {
+  symbol: string
+  priceMode: PriceMode
+  dailyFrom: string | undefined
+  chains: ChanNestedNode[]
+  syncRange: { start: string; end: string } | null
+  onRangeChange: (start: string, end: string) => void
+}) {
+  const kline = useQuery({
+    queryKey: QK.chanKlineFull(symbol),
+    queryFn: () =>
+      api.klineDaily(symbol, 120, { start: FULL_HISTORY_START, end: new Date().toISOString().slice(0, 10) }),
+    enabled: !!symbol,
+    staleTime: 60_000,
+  })
+  const week = useQuery({
+    queryKey: QK.chanStructure(symbol, 250, priceMode, undefined, '1w'),
+    queryFn: () => api.chanStructure(symbol, 250, priceMode, undefined, 'structure,signals,divergences', '1w'),
+    enabled: !!symbol,
+    staleTime: 60_000,
+    retry: false,
+  })
+
+  // 周 K 左沿: 日线样本起点所在那一周的周末日 (周 K 日期 = 周期最后一个交易日)
+  const ohlc: OHLC[] = useMemo(() => {
+    const rows = resampleOhlc(
+      (kline.data?.rows ?? []).map(r => ({
+        date: r.date, open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume,
+      })),
+      '1w',
+    )
+    const firstKey = dailyFrom ? isoWeekKey(dailyFrom) : null
+    const picked = firstKey == null ? rows : rows.filter(r => isoWeekKey(r.date) >= firstKey)
+    // 非前复权: 与主图同口径, 按同日「结构收盘 / 前复权收盘」比例换算
+    const modeClose = new Map<string, number>()
+    if (priceMode !== 'qfq' && week.data?.price_mode === priceMode) {
+      week.data.dates.forEach((d, i) => modeClose.set(d, week.data!.closes[i]))
+    }
+    return picked.flatMap(row => {
+      let k = 1
+      if (priceMode !== 'qfq') {
+        const target = modeClose.get(row.date)
+        if (target == null || !row.close) return []
+        k = target / row.close
+      }
+      return [{ ...row, open: row.open * k, high: row.high * k, low: row.low * k, close: row.close * k }]
+    })
+  }, [kline.data, week.data, dailyFrom, priceMode])
+
+  const overlay: ChanChartOverlay | undefined = useMemo(() => {
+    const data = week.data
+    const from = ohlc[0]?.date
+    if (!data || !from) return undefined
+
+    // 只取月线 / 周线色带 (日线色带画在下方日线图)
+    const bands = flattenBands(chains, from).filter(b => b.tier <= 1)
+    return {
+      strokes: (data.strokes ?? []).flatMap(x => clipStroke(x, from) ?? []),
+      segments: (data.segments ?? []).flatMap(x => clipStroke(x, from) ?? []),
+      divergences: (data.divergences ?? [])
+        .filter(d => d.diverged && d.date >= from)
+        .map(d => ({ date: d.date, price: d.price, direction: d.direction, scope: d.scope, diverged: d.diverged })),
+      nestedBands: bands,
+    }
+  }, [week.data, ohlc, chains])
+
+  const loading = kline.isLoading || week.isLoading
+  return (
+    <div className="relative">
+      <div className="text-[10px] text-muted px-1 pb-1">周线 · 与日线样本同一时间段</div>
+      <EChartsCandlestick
+        data={ohlc}
+        chanOverlay={overlay}
+        height={260}
+        visibleBars="all"
+        showMA={false}
+        showInfoBar={false}
+        syncRange={syncRange}
+        onVisibleRangeChange={onRangeChange}
+      />
+      {loading && (
+        <div className="absolute inset-0 grid place-items-center bg-base/60">
+          <Loader2 className="h-4 w-4 animate-spin text-muted" />
+        </div>
+      )}
+    </div>
+  )
+}

@@ -414,6 +414,16 @@ interface Props {
   volumeCompare?: VolumeCompareConfig
   /** 缠论结构叠加 (笔 / 线段 / 中枢) */
   chanOverlay?: ChanChartOverlay
+  /**
+   * 用户缩放 / 平移后回调可见区间的首尾日期 (多图联动用)。
+   * 程序应用 ``syncRange`` 触发的缩放不回调, 避免两图互相触发形成回环。
+   */
+  onVisibleRangeChange?: (startDate: string, endDate: string) => void
+  /**
+   * 外部指定的可见日期区间 (多图联动用): 按日期而非序号对齐, 所以周线图与日线图
+   * K 线根数不同也能同步。区间外侧按最近的 K 线吸附。
+   */
+  syncRange?: { start: string; end: string } | null
 }
 
 // 序列颜色 (双主题通用); 画布轴/网格/文字等主题相关色走 CT() 动态取
@@ -427,6 +437,25 @@ const THEME = {
   ma20: '#F97316',
   ma60: '#8B5CF6',
   bg: 'transparent',
+}
+
+/**
+ * 日期区间 → dataZoom 百分比 (多图联动): 左端取第一根 >= start 的 K 线,
+ * 右端取最后一根 <= end 的 K 线; 区间落在样本外时贴边, 至少保留一根。
+ * 与 dataZoom 回调里「百分比 → 序号」用同一个 (total-1) 分母, 两向换算可逆。
+ */
+export function dateRangeToZoom(dates: string[], startDate: string, endDate: string): { start: number; end: number } {
+  const total = dates.length
+  if (total <= 1) return { start: 0, end: 100 }
+  let i0 = dates.findIndex(d => d >= startDate)
+  if (i0 < 0) i0 = total - 1
+  let i1 = 0
+  for (let i = total - 1; i >= 0; i--) {
+    if (dates[i] <= endDate) { i1 = i; break }
+  }
+  if (i1 < i0) i1 = i0
+  const denom = total - 1
+  return { start: (i0 / denom) * 100, end: (i1 / denom) * 100 }
 }
 
 /** 当前主题的图表调色板 (buildOption/信息栏在渲染时调用; 主题切换由组件 effect 触发重建)。 */
@@ -1091,6 +1120,8 @@ export function EChartsCandlestick({
   activeIndicators = [],
   volumeCompare = { enabled: true, days: 1 },
   chanOverlay,
+  onVisibleRangeChange,
+  syncRange,
 }: Props) {
   const hoverSurfaceRef = useRef<HTMLDivElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -1101,6 +1132,10 @@ export function EChartsCandlestick({
   onDateClickRef.current = onDateClick
   const onPriceDoubleClickRef = useRef(onPriceDoubleClick)
   onPriceDoubleClickRef.current = onPriceDoubleClick
+  const onVisibleRangeChangeRef = useRef(onVisibleRangeChange)
+  onVisibleRangeChangeRef.current = onVisibleRangeChange
+  // 程序化缩放 (应用 syncRange / 恢复缩放) 期间置 true, dataZoom 回调据此不向外回传
+  const applyingSyncRef = useRef(false)
   // 主题: buildOption/信息栏内部通过 CT() 动态取调色板, 这里只负责切换时触发重建
   const theme = useTheme()
 
@@ -1351,6 +1386,13 @@ export function EChartsCandlestick({
         compactRef.current = newCompact
         updateCompactPresentation()
       }
+
+      // 联动: 只回传用户触发的缩放 / 平移
+      if (!applyingSyncRef.current && onVisibleRangeChangeRef.current && total > 0) {
+        const i0 = Math.max(0, Math.min(total - 1, Math.round((zoom.start / 100) * (total - 1))))
+        const i1 = Math.max(0, Math.min(total - 1, Math.round((zoom.end / 100) * (total - 1))))
+        onVisibleRangeChangeRef.current(d[i0].date, d[i1].date)
+      }
     })
 
     const ro = new ResizeObserver(() => { chart.resize() })
@@ -1461,13 +1503,15 @@ export function EChartsCandlestick({
 
     chart.setOption(option, true)
 
-    // 恢复用户缩放位置
+    // 恢复用户缩放位置 (程序化, 不向联动方回传)
     const zoom = userZoomRef.current
+    applyingSyncRef.current = true
     if (zoom) {
       chart.dispatchAction({ type: 'dataZoom', start: zoom.start, end: zoom.end })
     } else {
       chart.dispatchAction({ type: 'dataZoom', start: initialZoom.start, end: initialZoom.end })
     }
+    applyingSyncRef.current = false
 
     // 初始信息栏
     const infoEl = infoBarRef.current
@@ -1475,6 +1519,17 @@ export function EChartsCandlestick({
       infoEl.innerHTML = getInfoBarHTML()
     }
   }, [data, markers, ranges, priceLines, linkedPrice, showMA, showMarkersProp, activeIndicators, volumeCompare, chanOverlay, chartHeight, dates, dateIndexMap, initialZoom, getInfoBarHTML, theme])
+
+  // ===== 联动: 应用外部日期区间 (按日期找最近的 K 线, 转成百分比) =====
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart || !syncRange || dates.length === 0) return
+    const { start, end } = dateRangeToZoom(dates, syncRange.start, syncRange.end)
+    userZoomRef.current = { start, end }
+    applyingSyncRef.current = true
+    chart.dispatchAction({ type: 'dataZoom', start, end })
+    applyingSyncRef.current = false
+  }, [syncRange, dates])
 
   // 渲染信息栏容器 (内容由 JS 直接写入)
   const initialHTML = useMemo(() => {
