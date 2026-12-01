@@ -117,10 +117,12 @@ export const QK = {
   rpsRotation:          (days: number) => ['rps-rotation', days] as const,
 
   // 缠论结构分析 (后端扩展 chan.analysis) — 日线级别, 不进 SSE 刷新
-  chanStructure:       (symbol: string, days: number, priceMode: string, anchor?: string) =>
-                           ['chan-structure', symbol, days, priceMode, anchor ?? ''] as const,
+  chanStructure:       (symbol: string, days: number, priceMode: string, anchor?: string, level = '1d') =>
+                           ['chan-structure', symbol, days, priceMode, anchor ?? '', level] as const,
   chanKline:           (symbol: string, days: number) =>
                            ['chan-kline', symbol, days] as const,
+  chanKlineFull:       (symbol: string) =>
+                           ['chan-kline-full', symbol] as const,
   // 缠论选股 (后端扩展 chan.analysis) — 全市场扫描, 手动触发
   chanScreen:          (payload: unknown) => ['chan-screen', payload] as const,
 

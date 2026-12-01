@@ -31,6 +31,8 @@ import polars as pl
 class ChanLevel(StrEnum):
     """缠论级别。取值与前端 K 线周期标签保持一致。"""
 
+    MONTH = "1M"
+    WEEK = "1w"
     DAY = "1d"
     M30 = "30m"
     M5 = "5m"
@@ -44,6 +46,8 @@ def sub_level_of(level: ChanLevel) -> ChanLevel | None:
     只是喂入的 K 线粒度不同。
     """
     mapping = {
+        ChanLevel.MONTH: ChanLevel.WEEK,
+        ChanLevel.WEEK: ChanLevel.DAY,
         ChanLevel.DAY: ChanLevel.M30,
         ChanLevel.M30: ChanLevel.M5,
         ChanLevel.M5: ChanLevel.M1,
@@ -2101,6 +2105,114 @@ def analyze(
     )
 
 
+# ================================================================
+# 周线 / 月线 (由日线重采样, 2026-12-01)
+# ================================================================
+
+RESAMPLED_LEVELS = (ChanLevel.WEEK, ChanLevel.MONTH)
+
+
+def resample_bars(
+    bars: pl.DataFrame,
+    factors: pl.DataFrame | None,
+    params: ChanParams,
+    level: ChanLevel,
+) -> tuple[pl.DataFrame, AdjustedSeries]:
+    """把日线**先按 price_mode 复权, 再**合成周线 / 月线。
+
+    先复权再合成, 周期内跨除权日时高低点不会被除权缺口扭曲。
+    周期按自然周 (ISO 周) / 自然月划分; K 线日期取该周期**最后一个交易日**,
+    便于与日线对齐。高 = 周期最高, 低 = 周期最低, 收 = 最后一日收盘,
+    成交量 = 求和; ``raw_close`` 另存原始收盘 (同样取最后一日)。
+
+    返回 ``(重采样后的 K 线, 日线复权序列)``; K 线的价格列已是复权后价格,
+    之后应以 ``price_mode="raw"`` 送入分析, 不能再复权一次。
+    """
+    if level not in RESAMPLED_LEVELS:
+        raise ValueError(f"resample_bars 只支持 {[lv.value for lv in RESAMPLED_LEVELS]}, 收到 {level}")
+    series = apply_price_mode(bars, factors, params)
+    frame = pl.DataFrame(
+        {
+            "date": [_date.fromisoformat(d) for d in series.dates],
+            "high": series.high,
+            "low": series.low,
+            "close": series.close,
+            "raw_close_src": series.raw_close,
+            "volume": (
+                [float(v) for v in bars["volume"].fill_null(0).to_list()]
+                if "volume" in bars.columns
+                else [0.0] * len(series.dates)
+            ),
+        }
+    )
+    if level == ChanLevel.WEEK:
+        key = pl.col("date").dt.iso_year() * 100 + pl.col("date").dt.week()
+    else:
+        key = pl.col("date").dt.year() * 100 + pl.col("date").dt.month()
+    out = (
+        frame.with_columns(key.alias("_period"))
+        .group_by("_period", maintain_order=True)
+        .agg(
+            pl.col("date").last(),
+            pl.col("high").max(),
+            pl.col("low").min(),
+            pl.col("close").last(),
+            pl.col("raw_close_src").last().alias("raw_close"),
+            pl.col("volume").sum(),
+        )
+        .sort("date")
+        .select(
+            pl.col("date").cast(pl.Utf8),
+            pl.col("high").alias("raw_high"),
+            pl.col("low").alias("raw_low"),
+            pl.col("close").alias("raw_close_adj"),
+            "raw_close",
+            "volume",
+        )
+    )
+    return out, series
+
+
+def analyze_level(
+    daily_bars: pl.DataFrame,
+    params: ChanParams | None = None,
+    factors: pl.DataFrame | None = None,
+    symbol: str = "",
+) -> ChanStructure:
+    """按 ``params.level`` 分析: 日线直接分析, 周线 / 月线先由日线重采样。
+
+    笔、线段、中枢、背驰算法与日线完全相同 (含 ``min_k_count``), 只是 K 线粒度不同。
+    结果里的 ``price_mode`` / ``adj_anchor_date`` 回显日线复权口径, ``raw_closes``
+    为每根周期 K 线最后一日的原始收盘。
+    """
+    params = params or ChanParams()
+    if params.level not in RESAMPLED_LEVELS:
+        return analyze(daily_bars, params, factors=factors, symbol=symbol)
+    params.validate()
+    if daily_bars is None or daily_bars.is_empty():
+        raise ValueError("bars 为空")
+    resampled, series = resample_bars(daily_bars, factors, params, params.level)
+    if len(resampled) < 3:
+        raise ValueError("K 线不足 3 根, 无法构成一个分型")
+    feed = resampled.select(
+        "date", "raw_high", "raw_low", pl.col("raw_close_adj").alias("raw_close"), "volume"
+    )
+    structure = analyze(feed, replace(params, price_mode="raw"), symbol=symbol)
+    warnings = [w for w in structure.warnings if not w.startswith("volume_missing")]
+    if "volume" not in daily_bars.columns:
+        warnings.append("volume_missing: 无成交量数据, 背驰只按价差与长度判定")
+    if series.adj_factor_missing:
+        warnings.append("adj_factor_missing: 无复权因子数据, 已退化为原始价")
+    return replace(
+        structure,
+        price_mode=params.price_mode,
+        adj_anchor_date=series.adj_anchor_date,
+        adj_factor_missing=series.adj_factor_missing,
+        raw_closes=[float(v) for v in resampled["raw_close"].to_list()],
+        warnings=warnings,
+    )
+
+
 def analyze_sublevel(
     daily_bars: pl.DataFrame,
     sub_bars: pl.DataFrame,
@@ -2132,7 +2244,9 @@ __all__ = [
     "SegmentDivergence",
     "Stroke",
     "analyze",
+    "analyze_level",
     "analyze_sublevel",
+    "resample_bars",
     "apply_price_mode",
     "build_pivots",
     "build_segment_pivots",

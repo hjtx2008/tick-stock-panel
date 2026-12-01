@@ -11,7 +11,7 @@ import {
   type ChartMarker,
   type OHLC,
 } from '@/components/EChartsCandlestick'
-import { api } from '@/lib/api'
+import { api, type ChanLevel } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 
 /** 日历日 ≈ 交易日 × 1.45 —— 后端按交易日裁剪, 前端按日历日取窗口, 这里留一点缓冲 */
@@ -22,6 +22,55 @@ const DAY_OPTIONS = [
   { value: 250, label: '250 日' },
   { value: 500, label: '500 日' },
 ]
+
+const LEVEL_OPTIONS: { value: ChanLevel; label: string }[] = [
+  { value: '1M', label: '月线' },
+  { value: '1w', label: '周线' },
+  { value: '1d', label: '日线' },
+]
+
+const LEVEL_LABEL: Record<ChanLevel, string> = { '1M': '月线', '1w': '周线', '1d': '日线' }
+
+/** 周线 / 月线的蜡烛: 全部历史 (从 1990 年起取日 K) */
+const FULL_HISTORY_START = '1990-01-01'
+
+/** ISO 周键 (年*100+周), 与后端 polars dt.iso_year/dt.week 同口径 */
+function isoWeekKey(iso: string): number {
+  const d = new Date(`${iso}T00:00:00Z`)
+  const day = (d.getUTCDay() + 6) % 7 // 周一 = 0
+  d.setUTCDate(d.getUTCDate() - day + 3) // 本周周四决定所属 ISO 年
+  const year = d.getUTCFullYear()
+  const jan4 = new Date(Date.UTC(year, 0, 4))
+  const week = 1 + Math.round(((d.getTime() - jan4.getTime()) / 86_400_000 - 3 + ((jan4.getUTCDay() + 6) % 7)) / 7)
+  return year * 100 + week
+}
+
+/**
+ * 日 K 合成周线 / 月线蜡烛 (与后端 resample_bars 同口径):
+ * 开 = 首日开, 高 = 最高, 低 = 最低, 收 = 末日收, 量 = 求和, 日期 = 周期最后一个交易日。
+ */
+function resampleOhlc(rows: OHLC[], level: ChanLevel): OHLC[] {
+  if (level === '1d') return rows
+  const keyOf = (date: string) =>
+    level === '1w' ? isoWeekKey(date) : Number(date.slice(0, 4)) * 100 + Number(date.slice(5, 7))
+  const out: OHLC[] = []
+  let key: number | null = null
+  for (const row of rows) {
+    const k = keyOf(row.date)
+    const last = out[out.length - 1]
+    if (k !== key || !last) {
+      out.push({ ...row })
+      key = k
+    } else {
+      last.date = row.date
+      last.high = Math.max(last.high, row.high)
+      last.low = Math.min(last.low, row.low)
+      last.close = row.close
+      last.volume = (last.volume ?? 0) + (row.volume ?? 0)
+    }
+  }
+  return out
+}
 
 const PRICE_MODE_OPTIONS = [
   { value: 'qfq', label: '前复权' },
@@ -81,6 +130,8 @@ export function ChanPage() {
   const [name, setName] = useState('')
   const [days, setDays] = useState(250)
   const [priceMode, setPriceMode] = useState<PriceMode>('qfq')
+  const [level, setLevel] = useState<ChanLevel>('1d')
+  const isDaily = level === '1d'
 
   // URL 变化 (从选股页跳转) 时同步标的
   useEffect(() => {
@@ -91,26 +142,40 @@ export function ChanPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urlSymbol])
 
+  // 日线: 最近 N 日; 周线 / 月线: 全部历史 (结构也按全部历史合成)
   const kline = useQuery({
-    queryKey: QK.chanKline(symbol, days),
-    queryFn: () => api.klineDaily(symbol, Math.ceil(days * CALENDAR_PER_TRADING_DAY) + 30),
+    queryKey: isDaily ? QK.chanKline(symbol, days) : QK.chanKlineFull(symbol),
+    queryFn: () =>
+      isDaily
+        ? api.klineDaily(symbol, Math.ceil(days * CALENDAR_PER_TRADING_DAY) + 30)
+        : api.klineDaily(symbol, 120, {
+            start: FULL_HISTORY_START,
+            end: new Date().toISOString().slice(0, 10),
+          }),
     enabled: !!symbol,
     staleTime: 60_000,
   })
 
   const chan = useQuery({
-    queryKey: QK.chanStructure(symbol, days, priceMode),
-    queryFn: () => api.chanStructure(symbol, days, priceMode),
+    queryKey: QK.chanStructure(symbol, days, priceMode, undefined, level),
+    queryFn: () =>
+      api.chanStructure(symbol, days, priceMode, undefined, 'structure,signals,divergences', level),
     enabled: !!symbol,
     staleTime: 60_000,
     retry: false,
   })
 
   const ohlc: OHLC[] = useMemo(() => {
-    const rows = kline.data?.rows ?? []
+    // 周线 / 月线: 先用前复权日 K 合成周期蜡烛, 再走与日线相同的口径换算
+    const rows = resampleOhlc(
+      (kline.data?.rows ?? []).map(r => ({
+        date: r.date, open: r.open, high: r.high, low: r.low, close: r.close, volume: r.volume,
+      })),
+      level,
+    )
     // 后端缠论按「交易日数」裁剪, 日 K 接口按「日历日」取窗口 → 两者区间略有出入。
     // 这里以缠论样本起点为准裁剪, 保证叠加层铺满整张图。
-    const from = chan.data?.dates?.[0]
+    const from = chan.data?.level === level ? chan.data?.dates?.[0] : undefined
     const picked = from ? rows.filter(row => row.date >= from) : rows
     // 日 K 接口固定返回前复权价; 结构按所选 price_mode 计算。原始价 / 后复权时
     // 用同日「结构收盘 / 前复权收盘」比例换算蜡烛 (同一交易日内复权是等比缩放),
@@ -135,7 +200,7 @@ export function ChanPage() {
         volume: row.volume,
       }]
     })
-  }, [kline.data, chan.data, priceMode])
+  }, [kline.data, chan.data, priceMode, level])
 
   // 叠加层用 useMemo 固化引用 —— 否则每次渲染都会触发 ECharts 全量 setOption
   const overlay: ChanChartOverlay | undefined = useMemo(() => {
@@ -237,7 +302,7 @@ export function ChanPage() {
     <>
       <PageHeader
         title="缠论结构"
-        subtitle="日线级别 · 包含处理 / 分型 / 成笔 / 线段 / 中枢 / 背驰 / 买卖点"
+        subtitle={`${LEVEL_LABEL[level]}级别 · 包含处理 / 分型 / 成笔 / 线段 / 中枢 / 背驰 / 买卖点`}
         right={
           <div className="flex items-center gap-2 text-[10px] font-mono text-muted">
             <span className="flex items-center gap-1"><i className="inline-block w-3 h-[2px] bg-[#C74040]" />上涨笔</span>
@@ -268,7 +333,25 @@ export function ChanPage() {
             </span>
           )}
           <div className="flex items-center gap-1 ml-auto">
-            <span className="text-[10px] text-muted">周期</span>
+            <span className="text-[10px] text-muted">级别</span>
+            {LEVEL_OPTIONS.map(opt => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setLevel(opt.value)}
+                className={`px-2 py-1 rounded-btn text-xs transition-colors ${
+                  level === opt.value
+                    ? 'bg-sky-400/[0.12] text-sky-300 border border-sky-400/30'
+                    : 'text-secondary hover:bg-elevated border border-transparent'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className={`flex items-center gap-1 ${isDaily ? '' : 'opacity-40 pointer-events-none'}`}
+               title={isDaily ? undefined : '周线 / 月线取全部历史, 不按日数裁剪'}>
+            <span className="text-[10px] text-muted">{isDaily ? '周期' : '全部历史'}</span>
             {DAY_OPTIONS.map(opt => (
               <button
                 key={opt.value}
@@ -559,3 +642,4 @@ function Stat({ label, value }: { label: string; value: string }) {
     </div>
   )
 }
+

@@ -21,7 +21,7 @@ from app.custom.chan.core import (
     ChanLevel,
     ChanParams,
     ChanStructure,
-    analyze,
+    analyze_level,
 )
 from app.custom.chan.screener import (
     ChanScreenConditions,
@@ -63,13 +63,22 @@ def _parse_anchor(raw: str | None) -> date | None:
         raise HTTPException(status_code=400, detail=f"adj_anchor_date 非法: {raw}") from exc
 
 
-def _load_bars(repo, symbol: str, days: int) -> tuple[pl.DataFrame, str]:
-    """取原始价日 K (raw_high/raw_low/raw_close 优先, 缺失时退回复权价列)。"""
+def _load_bars(repo, symbol: str, days: int | None) -> tuple[pl.DataFrame, str]:
+    """取原始价日 K (raw_high/raw_low/raw_close 优先, 缺失时退回复权价列)。
+
+    ``days=None``: 取该标的全部历史 (周线 / 月线用)。
+    """
     asset_type = repo.resolve_asset_type(symbol)
     # 样本窗口 = 全市场最近 days 个交易日 (与选股器 scan_market 同一窗口):
     # 停牌股在窗口内的 K 线会少于 days 根, 但结构与选股结论一致。
-    window = market_window_dates(repo.store.data_dir / "kline_daily_enriched", days)
-    if window:
+    window = (
+        market_window_dates(repo.store.data_dir / "kline_daily_enriched", days)
+        if days is not None
+        else []
+    )
+    if days is None:
+        start, end = date(1990, 1, 1), repo.enriched_latest_date() or date.today()
+    elif window:
         start, end = date.fromisoformat(window[0]), date.fromisoformat(window[-1])
     else:
         # 无股票交易日历 (仅有 ETF/指数数据等) → 退回按该标的自身最近 days 根
@@ -97,7 +106,7 @@ def _load_bars(repo, symbol: str, days: int) -> tuple[pl.DataFrame, str]:
     keep = ["date", "raw_high", "raw_low", "raw_close"] + (["volume"] if "volume" in have else [])
     df = df.select(keep).sort("date")
     # days 是**交易日数**: 日历窗口只是取数范围, 这里裁剪到最近 N 个交易日
-    if df.height > days:
+    if days is not None and df.height > days:
         df = df.tail(days)
     return df, asset_type
 
@@ -121,6 +130,22 @@ def _load_factors(repo, symbol: str, asset_type: str) -> pl.DataFrame:
             "ex_factor": [float(r[1]) for r in rows],
         }
     )
+
+
+_SUPPORTED_LEVELS = (ChanLevel.DAY, ChanLevel.WEEK, ChanLevel.MONTH)
+
+
+def _parse_level(level: str) -> ChanLevel:
+    try:
+        lv = ChanLevel(level)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"未知级别: {level}") from exc
+    if lv not in _SUPPORTED_LEVELS:
+        raise HTTPException(
+            status_code=501,
+            detail=f"级别 {level} 尚未实现 (当前支持 {', '.join(x.value for x in _SUPPORTED_LEVELS)})",
+        )
+    return lv
 
 
 def _fractal_payload(f) -> dict:
@@ -271,27 +296,24 @@ def get_structure(
     """缠论结构分析。
 
     ``price_mode``: qfq(默认) / raw / hfq —— 复权口径, 响应回显实际锚点。
-    ``level``: 目前只实现 1d, 其余级别返回 501 (fail-closed)。
+    ``level``: 1d / 1w / 1M。周线、月线由日线先复权再合成, 取**全部历史**
+    (``days`` 只对日线生效); 分钟级别返回 501 (fail-closed)。
     """
-    if level != ChanLevel.DAY.value:
-        raise HTTPException(
-            status_code=501,
-            detail=f"级别 {level} 尚未实现 (当前只支持 {ChanLevel.DAY.value})",
-        )
+    lv = _parse_level(level)
     if price_mode not in ("qfq", "raw", "hfq"):
         raise HTTPException(status_code=400, detail=f"未知 price_mode: {price_mode}")
 
     repo = _repository()
-    bars, asset_type = _load_bars(repo, symbol, days)
+    bars, asset_type = _load_bars(repo, symbol, days if lv == ChanLevel.DAY else None)
     factors = _load_factors(repo, symbol, asset_type)
 
     params = ChanParams(
-        level=ChanLevel.DAY,
+        level=lv,
         price_mode=price_mode,  # type: ignore[arg-type]
         adj_anchor_date=_parse_anchor(adj_anchor_date),
     )
     try:
-        structure = analyze(bars, params, factors=factors, symbol=symbol)
+        structure = analyze_level(bars, params, factors=factors, symbol=symbol)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

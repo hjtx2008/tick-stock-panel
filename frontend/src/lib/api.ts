@@ -396,6 +396,9 @@ export interface ChanSummary {
   warnings: string[]
 }
 
+/** 缠论级别: 日线 / 周线 / 月线 (周线、月线由日线先复权再合成, 取全部历史) */
+export type ChanLevel = '1d' | '1w' | '1M'
+
 export interface ChanStructureResponse {
   symbol: string
   asset_type?: string
@@ -2469,12 +2472,14 @@ export const api = {
     priceMode: 'qfq' | 'raw' | 'hfq' = 'qfq',
     adjAnchorDate?: string,
     include = 'structure,signals,divergences',
+    level: ChanLevel = '1d',
   ) => {
     const params = new URLSearchParams({
       symbol,
       days: String(days),
       price_mode: priceMode,
       include,
+      level,
     })
     if (adjAnchorDate) params.set('adj_anchor_date', adjAnchorDate)
     return request<ChanStructureResponse>(`/api/chan/structure?${params.toString()}`)

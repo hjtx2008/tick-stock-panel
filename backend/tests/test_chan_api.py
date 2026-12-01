@@ -296,3 +296,24 @@ def test_market_window_skips_partitions_without_parquet(tmp_path) -> None:
         "2026-03-07", "2026-03-08", "2026-03-09",
     ]
     assert market_window_dates(tmp_path / "missing", 3) == []
+
+
+def test_weekly_level_uses_full_history_and_week_end_dates(client: TestClient) -> None:
+    """周线: 由全部日线合成 (days 不生效), K 线日期取每周最后一个交易日。"""
+    resp = client.get(
+        "/api/chan/structure",
+        params={"symbol": "000001.SZ", "level": "1w", "days": 30},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["level"] == "1w"
+    # _bars() 120 个连续日历日 (2026-01-05 周一起) → 18 个 ISO 周
+    assert len(body["dates"]) == 18
+    assert body["dates"][0] == "2026-01-11"
+    assert len(body["raw_closes"]) == len(body["dates"])
+
+
+def test_unknown_level_returns_400(client: TestClient) -> None:
+    resp = client.get("/api/chan/structure", params={"symbol": "000001.SZ", "level": "2w"})
+    assert resp.status_code == 400
+

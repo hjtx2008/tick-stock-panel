@@ -1435,3 +1435,51 @@ def test_feature_inclusion_uses_local_direction() -> None:
         stroke = _strokes_from_points([pts[0], pts[1]])[0]
         _push_feature(seq, stroke, j, initial_up=True, keep_boundary=False)
     assert [(e.high, e.low) for e in seq] == [(25, 21), (18, 10)]
+
+
+# ================================================================
+# 周线 / 月线重采样
+# ================================================================
+
+
+def test_resample_weekly_ohlcv_and_last_trading_day() -> None:
+    from app.custom.chan.core import ChanLevel, resample_bars
+
+    bars = pl.DataFrame(
+        {
+            # 2026-01-05(一) ~ 01-09(五) 一周, 01-12(一)、01-14(三) 下一周
+            "date": ["2026-01-05", "2026-01-06", "2026-01-09", "2026-01-12", "2026-01-14"],
+            "raw_high": [11.0, 13.0, 12.0, 15.0, 14.0],
+            "raw_low": [9.0, 10.0, 8.0, 12.0, 13.0],
+            "raw_close": [10.0, 12.0, 11.0, 14.0, 13.5],
+            "volume": [100.0, 200.0, 300.0, 400.0, 500.0],
+        }
+    )
+    out, _ = resample_bars(bars, None, ChanParams(price_mode="raw"), ChanLevel.WEEK)
+    assert out["date"].to_list() == ["2026-01-09", "2026-01-14"]
+    assert out["raw_high"].to_list() == [13.0, 15.0]
+    assert out["raw_low"].to_list() == [8.0, 12.0]
+    assert out["raw_close_adj"].to_list() == [11.0, 13.5]
+    assert out["volume"].to_list() == [600.0, 900.0]
+
+
+def test_resample_monthly_adjusts_before_merging() -> None:
+    """先复权再合成: 月内除权 (10 送 10, 前复权后除权前价格减半) 后高点不被缺口扭曲。"""
+    from app.custom.chan.core import ChanLevel, resample_bars
+
+    bars = pl.DataFrame(
+        {
+            "date": ["2026-01-05", "2026-01-06", "2026-01-07"],
+            "raw_high": [20.0, 10.5, 11.0],
+            "raw_low": [19.0, 9.5, 10.0],
+            "raw_close": [19.5, 10.0, 10.5],
+        }
+    )
+    factors = pl.DataFrame(
+        {"symbol": ["X"], "trade_date": [date(2026, 1, 6)], "ex_factor": [2.0]}
+    )
+    out, series = resample_bars(bars, factors, ChanParams(price_mode="qfq"), ChanLevel.MONTH)
+    assert out.height == 1
+    assert out["raw_high"][0] == pytest.approx(max(series.high))
+    assert out["raw_high"][0] == pytest.approx(11.0)  # 除权前 20 → 前复权 10
+    assert out["raw_close"][0] == pytest.approx(10.5)  # 原始收盘保留
