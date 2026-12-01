@@ -828,6 +828,26 @@ def test_daily_dump_stale_falls_back_to_api(monkeypatch):
     assert provider._get_client().calls != []
 
 
+def test_daily_dump_missing_tail_takes_head_from_dump_and_only_fetches_tail(monkeypatch):
+    """当日 dump 未发布 (dump 末端 08-28, 请求到 08-31 周一): 已覆盖的 08-26~08-28 取 dump,
+    只对缺的 08-29~08-31 逐标的补拉, 不再整窗逐标的重拉。"""
+    bars = {"000001.SZ": [_bar(date(2026, 8, 31), 12.0)]}
+    provider = _hist_provider(monkeypatch, _FakeHistClient(bars))
+    provider._dump_memo[fp._DAILY10_DUMP_KIND] = _recent_daily_dump()  # max=08-28 周五
+    progress = []
+    df = provider.get_daily(
+        ["000001.SZ"], datetime(2026, 8, 26), datetime(2026, 8, 31),
+        on_chunk_done=lambda c, t: progress.append((c, t)),
+    )
+    calls = provider._get_client().calls
+    assert len(calls) == 1
+    assert calls[0]["start"] == fp._ms_of_date(date(2026, 8, 29))  # 只补尾部
+    got = sorted(df["date"].to_list())
+    assert got[0] == date(2026, 8, 26) and got[-1] == date(2026, 8, 31)
+    assert date(2026, 8, 28) in got  # 来自 dump
+    assert progress[-1][0] == progress[-1][1]
+
+
 def test_daily_dump_weekend_end_covered(monkeypatch):
     """end 为周末且紧随 dump 末端 → 自然缺口, 仍走 dump。"""
     provider = _hist_provider(monkeypatch, _FakeHistClient({}))

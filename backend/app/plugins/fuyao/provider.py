@@ -244,6 +244,17 @@ def _dump_covers(dump: pl.DataFrame, start_d: date, end_d: date) -> bool:
     return start_d >= dmin and _tail_ok(end_d, dmax)
 
 
+def _dump_range(dump: pl.DataFrame) -> tuple[date, date] | None:
+    """已读入内存的 dump 的日期范围; 空表或缺 date_ms 列返回 None。"""
+    if dump.is_empty() or "date_ms" not in dump.columns:
+        return None
+    dates = pl.from_epoch(dump["date_ms"].cast(pl.Int64) + _SH_MS, time_unit="ms").dt.date()
+    dmin, dmax = dates.min(), dates.max()
+    if not isinstance(dmin, date) or not isinstance(dmax, date):
+        return None
+    return dmin, dmax
+
+
 def _dump_date_range(path: Path) -> tuple[date | None, date | None]:
     """lazy 读 parquet 的 date_ms 边界(走元数据/少量行组, 不整读大文件)。"""
     row = (
@@ -490,6 +501,23 @@ class FuyaoProvider:
                     if not df.is_empty():
                         yield df
                     return
+                ten_range = _dump_range(dump)
+                if ten_range is not None and ten_range[0] <= start_d <= ten_range[1]:
+                    # 起点在 dump 内、只缺尾部 (常见于当日 dump 尚未发布):
+                    # 已覆盖日期直接从 dump 取, 只对缺的尾部日期逐标的补拉。
+                    # 旧逻辑整窗回退逐标的接口, 全市场 5000+ 次请求约 30 分钟且易触发 429。
+                    head_end = ten_range[1]
+                    tail_start = head_end + timedelta(days=1)
+                    logger.info(
+                        "扶摇 10d dump 覆盖至 %s, 请求终点 %s: 已覆盖部分取 dump, "
+                        "缺口 [%s ~ %s] 逐标的补拉",
+                        head_end, end_d, tail_start, end_d,
+                    )
+                    yield from self._yield_dump_head_api_tail(
+                        dump, symbols, symset, start_d, head_end, tail_start, end_d,
+                        on_chunk_done,
+                    )
+                    return
             except FuyaoError as e:
                 logger.warning("扶摇 10d dump 不可用: %s", e)
 
@@ -574,6 +602,47 @@ class FuyaoProvider:
                         on_chunk_done(done, total)
                     if not df.is_empty():
                         yield df
+
+    def _yield_dump_head_api_tail(
+        self,
+        dump: pl.DataFrame,
+        symbols: list[str],
+        symset: set[str],
+        start_d: date,
+        head_end: date,
+        tail_start: date,
+        end_d: date,
+        on_chunk_done: Callable[[int, int], None] | None,
+    ) -> Iterator[pl.DataFrame]:
+        """[start_d, head_end] 从 dump 取; [tail_start, end_d] 逐标的 historical 补拉。
+
+        尾部全是周末 (``_tail_ok``) 时不补拉。逐标的接口按 ``_HIST_SYMBOL_BATCH``
+        分批产出, 进度回调总数 = 1 (dump) + 补拉批数。
+        """
+        need_tail = tail_start <= end_d and not _tail_ok(end_d, head_end)
+        batches = (
+            [symbols[i:i + _HIST_SYMBOL_BATCH] for i in range(0, len(symbols), _HIST_SYMBOL_BATCH)]
+            if need_tail
+            else []
+        )
+        total = 1 + len(batches)
+        head = self._daily_from_dump(dump, symset, start_d, head_end)
+        if on_chunk_done:
+            on_chunk_done(1, total)
+        if not head.is_empty():
+            yield head
+        for done, batch in enumerate(batches, start=2):
+            rows: list[dict] = []
+            for symbol in batch:
+                rows.extend(_kline_rows(
+                    symbol, self._historical_bars(symbol, tail_start, end_d),
+                ))
+                time.sleep(_HIST_INTERVAL_S)
+            df = normalize_daily(rows, source=self.name)
+            if on_chunk_done:
+                on_chunk_done(done, total)
+            if not df.is_empty():
+                yield df
 
     def _daily_dump_info(self) -> tuple[Path, date, date] | None:
         """返回多年 dump 的路径和覆盖范围,不把大文件读入进程内存。"""
