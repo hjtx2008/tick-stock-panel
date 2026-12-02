@@ -22,10 +22,18 @@ def setup(registrar) -> None:
 
 
 def startup(context) -> None:
-    """绑定运行时上下文 (仓库只读句柄 + 数据目录)。"""
+    """绑定运行时上下文 (仓库只读句柄 + 数据目录), 并启动定时选股调度。"""
     from app.custom.chan.api import bind_context
 
     bind_context(context)
+    try:
+        from app.custom.chan.schedule import scheduler
+
+        scheduler.start(context.repository, context.data_dir)
+    except Exception:  # 定时选股是附加功能, 失败不影响结构页与选股页
+        import logging
+
+        logging.getLogger(__name__).exception("chan screen scheduler start failed")
 
 
 __all__ = ["EXTENSION_API_VERSION", "EXTENSION_ID", "setup", "startup"]

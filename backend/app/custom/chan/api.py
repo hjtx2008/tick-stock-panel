@@ -402,6 +402,119 @@ def get_nested(
 
 
 # ================================================================
+# 定时选股方案 (每天定时扫描, 命中推送飞书)
+# ================================================================
+
+
+class ScreenPlanIn(BaseModel):
+    """方案请求体: 条件字段与 /screen 一致, 另加名称与启用开关。"""
+
+    name: str = Field(..., min_length=1, max_length=40)
+    enabled: bool = True
+    days: int = Field(250, ge=30, le=_MAX_DAYS)
+    signal_kinds: list[str] = Field(default_factory=list)
+    trend: list[str] = Field(default_factory=list)
+    divergence_scope: list[str] = Field(default_factory=list)
+    require_divergence: bool = False
+    require_segment_divergence: bool = False
+    require_segment_pivot: bool = False
+    max_signal_age: int = Field(0, ge=0, le=_MAX_DAYS)
+    symbols: list[str] = Field(default_factory=list)
+
+
+class ScheduleTimeIn(BaseModel):
+    hour: int = Field(..., ge=0, le=23)
+    minute: int = Field(..., ge=0, le=59)
+
+
+def _data_dir():
+    if _CONTEXT is None:
+        raise HTTPException(status_code=503, detail="缠论扩展上下文尚未初始化")
+    return _CONTEXT.data_dir
+
+
+def _plans_payload() -> dict:
+    from dataclasses import asdict
+
+    from app.custom.chan import schedule as sched_mod
+
+    store = sched_mod.load_store(_data_dir())
+    return {
+        "schedule": store["schedule"],
+        "next_run_at": sched_mod.scheduler.next_run_time(),
+        "push_top_n": sched_mod.PUSH_TOP_N,
+        "plans": [
+            {**asdict(p), "summary": sched_mod.describe_conditions(p)}
+            for p in sched_mod.list_plans(_data_dir())
+        ],
+    }
+
+
+@router.get("/screen/plans")
+def list_screen_plans() -> dict:
+    """定时选股方案列表 + 统一运行时间 + 下次运行时间。"""
+    return _plans_payload()
+
+
+@router.post("/screen/plans")
+def create_screen_plan(body: ScreenPlanIn) -> dict:
+    from app.custom.chan import schedule as sched_mod
+
+    try:
+        sched_mod.upsert_plan(_data_dir(), body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _plans_payload()
+
+
+@router.put("/screen/plans/{plan_id}")
+def update_screen_plan(plan_id: str, body: ScreenPlanIn) -> dict:
+    from app.custom.chan import schedule as sched_mod
+
+    try:
+        sched_mod.upsert_plan(_data_dir(), body.model_dump(), plan_id=plan_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="方案不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _plans_payload()
+
+
+@router.delete("/screen/plans/{plan_id}")
+def delete_screen_plan(plan_id: str) -> dict:
+    from app.custom.chan import schedule as sched_mod
+
+    try:
+        sched_mod.delete_plan(_data_dir(), plan_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="方案不存在") from exc
+    return _plans_payload()
+
+
+@router.put("/screen/schedule")
+def update_screen_schedule(body: ScheduleTimeIn) -> dict:
+    """修改所有方案共用的每日运行时间 (立即生效, 不用重启)。"""
+    from app.custom.chan import schedule as sched_mod
+
+    sched_mod.set_schedule_time(_data_dir(), body.hour, body.minute)
+    sched_mod.scheduler.reschedule()
+    return _plans_payload()
+
+
+@router.post("/screen/plans/{plan_id}/run")
+def run_screen_plan(plan_id: str, push: bool = Query(False)) -> dict:
+    """立即执行一套方案。``push=false`` 只扫描不推送 (试运行, 不写运行记录);
+    ``push=true`` 与定时任务完全相同 (命中 > 0 时推送飞书, 并写运行记录)。"""
+    from app.custom.chan import schedule as sched_mod
+
+    plan = next((p for p in sched_mod.list_plans(_data_dir()) if p.id == plan_id), None)
+    if plan is None:
+        raise HTTPException(status_code=404, detail="方案不存在")
+    result = sched_mod.run_plan(_repository(), _data_dir(), plan, push=push)
+    return {**result, **_plans_payload()}
+
+
+# ================================================================
 # 选股器
 # ================================================================
 

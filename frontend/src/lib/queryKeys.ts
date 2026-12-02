@@ -127,6 +127,7 @@ export const QK = {
                            ['chan-nested', symbol, days, priceMode] as const,
   // 缠论选股 (后端扩展 chan.analysis) — 全市场扫描, 手动触发
   chanScreen:          (payload: unknown) => ['chan-screen', payload] as const,
+  chanScreenPlans:     ['chan-screen-plans'] as const,
 
   // 市场环境(Regime) — 日级离线计算, 不进 SSE 刷新
   regimeHistory:        (limit?: number) => ['regime-history', limit ?? 0] as const,

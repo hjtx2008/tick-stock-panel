@@ -2246,7 +2246,6 @@ __all__ = [
     "analyze",
     "analyze_level",
     "analyze_sublevel",
-    "resample_bars",
     "apply_price_mode",
     "build_pivots",
     "build_segment_pivots",
@@ -2260,5 +2259,6 @@ __all__ = [
     "detect_segment_divergence",
     "find_fractals",
     "merge_klines",
+    "resample_bars",
     "sub_level_of",
 ]

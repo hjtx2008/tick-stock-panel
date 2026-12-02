@@ -474,6 +474,39 @@ export interface ChanScreenRequest {
   max_signal_age?: number
 }
 
+/** 定时选股方案 (条件字段与 ChanScreenRequest 一致) */
+export interface ChanScreenPlanIn {
+  name: string
+  enabled: boolean
+  days: number
+  signal_kinds: string[]
+  trend: string[]
+  divergence_scope: string[]
+  require_divergence: boolean
+  require_segment_divergence: boolean
+  require_segment_pivot: boolean
+  max_signal_age: number
+  symbols: string[]
+}
+
+export interface ChanScreenPlan extends ChanScreenPlanIn {
+  id: string
+  /** 一行条件摘要 (后端生成) */
+  summary: string
+  last_run_at: string | null
+  /** pushed / no_match / skipped / failed */
+  last_status: string | null
+  last_matched: number | null
+  last_message: string | null
+}
+
+export interface ChanScreenPlansResponse {
+  schedule: { hour: number; minute: number }
+  next_run_at: string | null
+  push_top_n: number
+  plans: ChanScreenPlan[]
+}
+
 /** 选股结果里的单个标的。 */
 export interface ChanScreenMatch {
   symbol: string
@@ -2526,6 +2559,26 @@ export const api = {
   chanNested: (symbol: string, days = 250, priceMode: 'qfq' | 'raw' | 'hfq' = 'qfq') =>
     request<ChanNestedResponse>(
       `/api/chan/nested?${new URLSearchParams({ symbol, days: String(days), price_mode: priceMode }).toString()}`,
+    ),
+  /** 缠论定时选股方案 */
+  chanScreenPlans: () => request<ChanScreenPlansResponse>('/api/chan/screen/plans'),
+  chanScreenPlanCreate: (body: ChanScreenPlanIn) =>
+    request<ChanScreenPlansResponse>('/api/chan/screen/plans', { method: 'POST', body: JSON.stringify(body) }),
+  chanScreenPlanUpdate: (id: string, body: ChanScreenPlanIn) =>
+    request<ChanScreenPlansResponse>(`/api/chan/screen/plans/${encodeURIComponent(id)}`, {
+      method: 'PUT', body: JSON.stringify(body),
+    }),
+  chanScreenPlanDelete: (id: string) =>
+    request<ChanScreenPlansResponse>(`/api/chan/screen/plans/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  chanScreenSchedule: (hour: number, minute: number) =>
+    request<ChanScreenPlansResponse>('/api/chan/screen/schedule', {
+      method: 'PUT', body: JSON.stringify({ hour, minute }),
+    }),
+  /** 立即执行: push=false 试运行 (不推送、不写记录); push=true 与定时任务相同 */
+  chanScreenPlanRun: (id: string, push: boolean) =>
+    request<ChanScreenPlansResponse & { status: string; matched: number | null; message: string }>(
+      `/api/chan/screen/plans/${encodeURIComponent(id)}/run?push=${push}`,
+      { method: 'POST', timeoutMs: 180_000 },
     ),
   /** 缠论选股 (后端扩展 chan.analysis) —— 全市场扫描耗时数秒, 放宽超时 */
   chanScreen: (body: ChanScreenRequest) =>

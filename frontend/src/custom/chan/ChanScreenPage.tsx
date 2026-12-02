@@ -1,10 +1,11 @@
 import { useMemo, useState } from 'react'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { AlertTriangle, GitBranch, Loader2, Search } from 'lucide-react'
+import { AlertTriangle, BellRing, GitBranch, Loader2, Play, Save, Search, Send, Trash2, Upload } from 'lucide-react'
 import { PageHeader } from '@/components/PageHeader'
 import { EmptyState } from '@/components/EmptyState'
-import { api, type ChanScreenMatch } from '@/lib/api'
+import { api, type ChanScreenMatch, type ChanScreenPlan, type ChanScreenPlanIn } from '@/lib/api'
+import { QK } from '@/lib/queryKeys'
 
 const DAY_OPTIONS = [
   { value: 120, label: '120 日' },
@@ -140,6 +141,19 @@ export function ChanScreenPage() {
     mutationFn: () => api.chanScreen(payload),
   })
 
+  /** 把一套方案的条件填回上方表单 (之后可修改并「更新」或另存) */
+  const loadPlan = (p: ChanScreenPlan) => {
+    setDays(p.days)
+    setSignalKinds(p.signal_kinds)
+    setTrend(p.trend)
+    setScope(p.divergence_scope)
+    setRequireDivergence(p.require_divergence)
+    setRequireSegmentDivergence(p.require_segment_divergence)
+    setRequireSegmentPivot(p.require_segment_pivot)
+    setMaxSignalAge(p.max_signal_age)
+    setSymbolText(p.symbols.join(' '))
+  }
+
   const matches: ChanScreenMatch[] = scan.data?.matches ?? []
   const errorText = scan.error instanceof Error ? scan.error.message : null
 
@@ -261,6 +275,8 @@ export function ChanScreenPage() {
           </div>
         </div>
 
+        <PlansPanel current={payload} onLoad={loadPlan} />
+
         {/* 结果 */}
         <div className="rounded-card border border-border bg-elevated/30 p-3">
           <div className="flex items-center gap-2 text-xs text-muted mb-2">
@@ -364,5 +380,227 @@ export function ChanScreenPage() {
         </div>
       </div>
     </>
+  )
+}
+
+
+const STATUS_TEXT: Record<string, { label: string; cls: string }> = {
+  pushed: { label: '已推送', cls: 'text-[#2D9B65]' },
+  no_match: { label: '无命中', cls: 'text-muted' },
+  skipped: { label: '未推送', cls: 'text-[#E8A33D]' },
+  failed: { label: '失败', cls: 'text-[#C74040]' },
+}
+
+/**
+ * 定时选股方案: 每天到点 (默认 18:00, 含周末节假日) 依次执行所有启用方案,
+ * 命中 > 0 时推送一张飞书卡片 (前 N 只); 命中 0 只不推送。
+ * 飞书 Webhook 复用「设置 → 实时监控」里的全局配置。
+ */
+function PlansPanel({
+  current,
+  onLoad,
+}: {
+  current: Omit<ChanScreenPlanIn, 'name' | 'enabled'> & { limit?: number }
+  onLoad: (p: ChanScreenPlan) => void
+}) {
+  const qc = useQueryClient()
+  const plans = useQuery({ queryKey: QK.chanScreenPlans, queryFn: api.chanScreenPlans, staleTime: 30_000 })
+  const [name, setName] = useState('')
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [timeDraft, setTimeDraft] = useState<string | null>(null)
+
+  const done = (data: unknown, msg?: string) => {
+    qc.setQueryData(QK.chanScreenPlans, data)
+    if (msg) setNotice(msg)
+  }
+  const fail = (e: unknown) => setNotice(e instanceof Error ? e.message : String(e))
+
+  const body = (enabled = true): ChanScreenPlanIn => {
+    const { limit: _limit, ...cond } = current
+    void _limit
+    return { ...cond, name: name.trim(), enabled }
+  }
+  const save = useMutation({
+    mutationFn: () => {
+      const existing = plans.data?.plans.find(p => p.id === editingId)
+      return editingId
+        ? api.chanScreenPlanUpdate(editingId, body(existing?.enabled ?? true))
+        : api.chanScreenPlanCreate(body())
+    },
+    onSuccess: d => { done(d, editingId ? `已更新方案「${name.trim()}」` : `已保存方案「${name.trim()}」`); setEditingId(null); setName('') },
+    onError: fail,
+  })
+  const toggle = useMutation({
+    mutationFn: (p: ChanScreenPlan) => {
+      const { id, summary, last_run_at, last_status, last_matched, last_message, ...rest } = p
+      void id; void summary; void last_run_at; void last_status; void last_matched; void last_message
+      return api.chanScreenPlanUpdate(p.id, { ...rest, enabled: !p.enabled })
+    },
+    onSuccess: d => done(d),
+    onError: fail,
+  })
+  const remove = useMutation({
+    mutationFn: (p: ChanScreenPlan) => api.chanScreenPlanDelete(p.id),
+    onSuccess: d => done(d, '已删除'),
+    onError: fail,
+  })
+  const run = useMutation({
+    mutationFn: ({ p, push }: { p: ChanScreenPlan; push: boolean }) => api.chanScreenPlanRun(p.id, push),
+    onSuccess: d => done(d, d.message),
+    onError: fail,
+  })
+  const setTime = useMutation({
+    mutationFn: (hm: string) => {
+      const [h, m] = hm.split(':').map(Number)
+      return api.chanScreenSchedule(h, m)
+    },
+    onSuccess: d => { done(d, '运行时间已更新'); setTimeDraft(null) },
+    onError: fail,
+  })
+
+  const data = plans.data
+  const hm = data ? `${String(data.schedule.hour).padStart(2, '0')}:${String(data.schedule.minute).padStart(2, '0')}` : '18:00'
+  const busy = run.isPending ? run.variables?.p.id : null
+
+  return (
+    <div className="rounded-card border border-border bg-elevated/30 p-3 space-y-2">
+      <div className="flex items-center gap-2 flex-wrap text-xs">
+        <BellRing className="h-3.5 w-3.5 text-muted" />
+        <span className="text-muted">定时选股 · 飞书推送</span>
+        <span className="text-[10px] text-muted">
+          每天
+          <input
+            type="time"
+            value={timeDraft ?? hm}
+            onChange={e => setTimeDraft(e.target.value)}
+            className="mx-1 bg-base border border-border rounded-btn px-1 py-0.5 text-xs font-mono"
+          />
+          执行所有启用方案 (含周末节假日) · 命中 0 只不推送 · 卡片列前 {data?.push_top_n ?? 10} 只
+        </span>
+        {timeDraft && timeDraft !== hm && (
+          <button type="button" onClick={() => setTime.mutate(timeDraft)}
+                  className="px-2 py-0.5 rounded-btn text-xs bg-sky-400/[0.12] text-sky-300 border border-sky-400/30">
+            保存时间
+          </button>
+        )}
+        {data?.next_run_at && (
+          <span className="text-[10px] font-mono text-muted">下次 {data.next_run_at.replace('T', ' ').slice(5, 16)}</span>
+        )}
+        <Link to="/settings?tab=monitoring" className="ml-auto text-[10px] text-sky-300 hover:underline">
+          飞书 Webhook 设置
+        </Link>
+      </div>
+
+      <div className="flex items-center gap-2 flex-wrap">
+        <input
+          type="text"
+          value={name}
+          onChange={e => setName(e.target.value)}
+          maxLength={40}
+          placeholder={editingId ? '方案名称' : '把上方当前条件保存为定时方案, 输入名称'}
+          className="w-64 bg-base border border-border rounded-btn px-2 py-1 text-xs"
+        />
+        <button
+          type="button"
+          disabled={!name.trim() || save.isPending}
+          onClick={() => save.mutate()}
+          className="flex items-center gap-1 px-3 py-1 rounded-btn text-xs bg-sky-400/[0.12] text-sky-300 border border-sky-400/30 disabled:opacity-40"
+        >
+          <Save className="h-3.5 w-3.5" />
+          {editingId ? '用当前条件更新方案' : '保存为定时方案'}
+        </button>
+        {editingId && (
+          <button type="button" onClick={() => { setEditingId(null); setName('') }}
+                  className="px-2 py-1 rounded-btn text-xs text-secondary hover:bg-elevated">
+            取消编辑
+          </button>
+        )}
+        {notice && <span className="text-[11px] text-secondary">{notice}</span>}
+      </div>
+
+      {plans.isLoading ? (
+        <div className="text-[11px] text-muted">加载方案…</div>
+      ) : plans.error ? (
+        <div className="text-[11px] text-[#E8A33D]">{plans.error instanceof Error ? plans.error.message : '方案加载失败'}</div>
+      ) : !data || data.plans.length === 0 ? (
+        <div className="text-[11px] text-muted">还没有定时方案。设好上方条件后, 输入名称保存即可。</div>
+      ) : (
+        <table className="w-full text-[11px]">
+          <thead>
+            <tr className="text-muted">
+              <th className="text-left font-normal pb-1 w-12">启用</th>
+              <th className="text-left font-normal pb-1">方案</th>
+              <th className="text-left font-normal pb-1">条件</th>
+              <th className="text-left font-normal pb-1">上次运行</th>
+              <th className="text-right font-normal pb-1">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.plans.map(p => {
+              const st = p.last_status ? STATUS_TEXT[p.last_status] : null
+              return (
+                <tr key={p.id} className={`border-t border-border/60 ${p.enabled ? '' : 'opacity-50'}`}>
+                  <td className="py-1">
+                    <input type="checkbox" checked={p.enabled} onChange={() => toggle.mutate(p)} />
+                  </td>
+                  <td className="py-1 pr-2 whitespace-nowrap text-foreground">{p.name}</td>
+                  <td className="py-1 pr-2 text-muted">{p.summary}</td>
+                  <td className="py-1 pr-2 whitespace-nowrap" title={p.last_message ?? ''}>
+                    {p.last_run_at ? (
+                      <>
+                        <span className="font-mono text-muted">{p.last_run_at.replace('T', ' ').slice(5, 16)}</span>{' '}
+                        <span className={st?.cls}>{st?.label ?? p.last_status}</span>
+                        {p.last_matched != null && <span className="text-muted"> · {p.last_matched} 只</span>}
+                      </>
+                    ) : (
+                      <span className="text-muted">—</span>
+                    )}
+                  </td>
+                  <td className="py-1 text-right whitespace-nowrap">
+                    <IconBtn title="把条件填回上方表单, 修改后可更新" onClick={() => { onLoad(p); setEditingId(p.id); setName(p.name); setNotice(null) }}>
+                      <Upload className="h-3.5 w-3.5" />
+                    </IconBtn>
+                    <IconBtn title="试运行: 只扫描, 不推送, 不写运行记录" disabled={!!busy} onClick={() => run.mutate({ p, push: false })}>
+                      {busy === p.id && run.variables?.push === false ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                    </IconBtn>
+                    <IconBtn title="立即执行并推送飞书 (与定时任务相同)" disabled={!!busy} onClick={() => run.mutate({ p, push: true })}>
+                      {busy === p.id && run.variables?.push ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                    </IconBtn>
+                    <IconBtn title="删除方案" onClick={() => { if (window.confirm(`删除方案「${p.name}」?`)) remove.mutate(p) }}>
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </IconBtn>
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      )}
+    </div>
+  )
+}
+
+function IconBtn({
+  title,
+  onClick,
+  disabled,
+  children,
+}: {
+  title: string
+  onClick: () => void
+  disabled?: boolean
+  children: React.ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      disabled={disabled}
+      className="ml-1 p-1 rounded-btn text-secondary hover:bg-elevated hover:text-foreground disabled:opacity-40"
+    >
+      {children}
+    </button>
   )
 }
