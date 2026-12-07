@@ -22,6 +22,7 @@ from app.data_providers.base import AssetType
 from app.indicators.pipeline import filter_halt_days
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.services import preferences
+from app.services.adj_factor_guard import validate_new_factors
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
 from app.tickflow.rate_limits import chunked, resolve_limit, sleep_between_batches
@@ -431,6 +432,8 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
                 on_chunk_done=on_chunk_done,
                 **extra,
             )
+            # 写入前统一涨跌停自检 (所有数据源共用, 见 adj_factor_guard)
+            new_data = validate_new_factors(new_data, repo.store.data_dir, asset_type)
             if new_data.is_empty():
                 return 0, []
             affected = new_data["symbol"].unique().to_list()
@@ -497,6 +500,11 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
         return 0, []
 
     new_data = pl.concat(all_dfs, how="diagonal_relaxed") if len(all_dfs) > 1 else all_dfs[0]
+
+    # 写入前统一涨跌停自检 (所有数据源共用, 见 adj_factor_guard)
+    new_data = validate_new_factors(new_data, repo.store.data_dir, asset_type)
+    if new_data.is_empty():
+        return 0, []
 
     # 提取受影响的 symbol 列表(合并前)
     affected = new_data["symbol"].unique().to_list()
