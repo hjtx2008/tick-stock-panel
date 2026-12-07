@@ -487,6 +487,8 @@ export interface ChanScreenPlanIn {
   require_segment_pivot: boolean
   max_signal_age: number
   symbols: string[]
+  /** 命中 0 只时也推送一条「今日无命中」提示 */
+  notify_empty: boolean
 }
 
 export interface ChanScreenPlan extends ChanScreenPlanIn {
@@ -494,7 +496,7 @@ export interface ChanScreenPlan extends ChanScreenPlanIn {
   /** 一行条件摘要 (后端生成) */
   summary: string
   last_run_at: string | null
-  /** pushed / no_match / skipped / failed */
+  /** pushed / notified (无命中已提示) / no_match / skipped / failed */
   last_status: string | null
   last_matched: number | null
   last_message: string | null

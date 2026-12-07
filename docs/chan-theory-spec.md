@@ -1771,13 +1771,13 @@ backend/tests/fixtures/chan/<sample_id>.json
 ### 定时选股 + 飞书推送（✅ 2026-12-01）
 
 使用者确认的口径：**多套方案**；**每天都跑**（含周末、节假日，非交易日结果与前一交易日相同）；
-命中 **0 只不推送**；卡片最多列 **前 10 只**（排序同选股页：最近买卖点优先），注明总命中数。
+命中 **0 只默认不推送**（每套方案可开「无命中提示」`notify_empty`，改为推送一条「今日无命中」卡片，2026-12-06）；卡片最多列 **前 10 只**（排序同选股页：最近买卖点优先），注明总命中数。
 
 | 项 | 说明 |
 |---|---|
 | 方案 | 名称 + 启用开关 + 与 `/api/chan/screen` 相同的条件；存 `data/user_data/chan_screen_plans.json`（不入库，原子写） |
-| 调度 | 缠论扩展自带 `BackgroundScheduler`（`schedule.py`），所有启用方案共用一个时间（默认 **18:00**），到点依次执行；`misfire_grace_time=1h`（到点时进程在重启，1 小时内起来仍补跑）；不改核心盘后管道 |
+| 调度 | 缠论扩展自带 `BackgroundScheduler`（`schedule.py`），所有启用方案共用一个时间（默认 **18:00**），到点依次执行；`misfire_grace_time=1h`（到点时进程在重启，1 小时内起来仍补跑）；推送失败后隔 1 分钟、3 分钟各补发一次（飞书整点限流 code 11232，12-02 实测；页面「立即推送」不补发）；不改核心盘后管道 |
 | 推送 | 复用「设置 → 实时监控」的全局飞书 Webhook / 签名密钥，`send_feishu_card`；标题「缠论选股 · 方案名」，副标题「数据日 · 命中 N 只」；每只列名称、代码、现价、走势、命中那类买卖点的最近一个 |
-| 运行记录 | 每套方案记 `last_run_at / last_status (pushed / no_match / skipped / failed) / last_matched / last_message`；未配置 Webhook 记 `skipped`；扫描出错记 `failed`，不影响其它方案 |
+| 运行记录 | 每套方案记 `last_run_at / last_status (pushed / notified / no_match / skipped / failed) / last_matched / last_message`；未配置 Webhook 记 `skipped`；扫描出错记 `failed`，不影响其它方案 |
 | 接口 | `GET/POST /api/chan/screen/plans`、`PUT/DELETE /api/chan/screen/plans/{id}`、`PUT /api/chan/screen/schedule`、`POST /api/chan/screen/plans/{id}/run?push=`（`push=false` 试运行：不推送、不写记录） |
 | 前端 | 缠论选股页「定时选股 · 飞书推送」面板：把当前条件保存为方案、启用开关、改运行时间、载入条件编辑、试运行、立即推送、删除 |

@@ -420,6 +420,8 @@ class ScreenPlanIn(BaseModel):
     require_segment_pivot: bool = False
     max_signal_age: int = Field(0, ge=0, le=_MAX_DAYS)
     symbols: list[str] = Field(default_factory=list)
+    notify_empty: bool = False
+    """命中 0 只时也推送一条「今日无命中」提示。"""
 
 
 class ScheduleTimeIn(BaseModel):

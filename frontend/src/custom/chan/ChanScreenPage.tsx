@@ -386,6 +386,7 @@ export function ChanScreenPage() {
 
 const STATUS_TEXT: Record<string, { label: string; cls: string }> = {
   pushed: { label: '已推送', cls: 'text-[#2D9B65]' },
+  notified: { label: '无命中 · 已提示', cls: 'text-[#2D9B65]' },
   no_match: { label: '无命中', cls: 'text-muted' },
   skipped: { label: '未推送', cls: 'text-[#E8A33D]' },
   failed: { label: '失败', cls: 'text-[#C74040]' },
@@ -393,14 +394,15 @@ const STATUS_TEXT: Record<string, { label: string; cls: string }> = {
 
 /**
  * 定时选股方案: 每天到点 (默认 18:00, 含周末节假日) 依次执行所有启用方案,
- * 命中 > 0 时推送一张飞书卡片 (前 N 只); 命中 0 只不推送。
+ * 命中 > 0 时推送一张飞书卡片 (前 N 只); 命中 0 只默认不推送,
+ * 方案开启「无命中也提示」后推送一条「今日无命中」。
  * 飞书 Webhook 复用「设置 → 实时监控」里的全局配置。
  */
 function PlansPanel({
   current,
   onLoad,
 }: {
-  current: Omit<ChanScreenPlanIn, 'name' | 'enabled'> & { limit?: number }
+  current: Omit<ChanScreenPlanIn, 'name' | 'enabled' | 'notify_empty'> & { limit?: number }
   onLoad: (p: ChanScreenPlan) => void
 }) {
   const qc = useQueryClient()
@@ -416,26 +418,33 @@ function PlansPanel({
   }
   const fail = (e: unknown) => setNotice(e instanceof Error ? e.message : String(e))
 
-  const body = (enabled = true): ChanScreenPlanIn => {
+  // 表单只管条件; 启用开关、无命中提示这类方案自身设置在更新时沿用原值
+  const body = (existing?: ChanScreenPlan): ChanScreenPlanIn => {
     const { limit: _limit, ...cond } = current
     void _limit
-    return { ...cond, name: name.trim(), enabled }
+    return {
+      ...cond,
+      name: name.trim(),
+      enabled: existing?.enabled ?? true,
+      notify_empty: existing?.notify_empty ?? false,
+    }
   }
   const save = useMutation({
     mutationFn: () => {
       const existing = plans.data?.plans.find(p => p.id === editingId)
       return editingId
-        ? api.chanScreenPlanUpdate(editingId, body(existing?.enabled ?? true))
+        ? api.chanScreenPlanUpdate(editingId, body(existing))
         : api.chanScreenPlanCreate(body())
     },
     onSuccess: d => { done(d, editingId ? `已更新方案「${name.trim()}」` : `已保存方案「${name.trim()}」`); setEditingId(null); setName('') },
     onError: fail,
   })
-  const toggle = useMutation({
-    mutationFn: (p: ChanScreenPlan) => {
+  // 改方案的单个开关 (启用 / 无命中提示), 其余字段原样回写
+  const patch = useMutation({
+    mutationFn: ({ p, change }: { p: ChanScreenPlan; change: Partial<ChanScreenPlanIn> }) => {
       const { id, summary, last_run_at, last_status, last_matched, last_message, ...rest } = p
       void id; void summary; void last_run_at; void last_status; void last_matched; void last_message
-      return api.chanScreenPlanUpdate(p.id, { ...rest, enabled: !p.enabled })
+      return api.chanScreenPlanUpdate(p.id, { ...rest, ...change })
     },
     onSuccess: d => done(d),
     onError: fail,
@@ -476,7 +485,7 @@ function PlansPanel({
             onChange={e => setTimeDraft(e.target.value)}
             className="mx-1 bg-base border border-border rounded-btn px-1 py-0.5 text-xs font-mono"
           />
-          执行所有启用方案 (含周末节假日) · 命中 0 只不推送 · 卡片列前 {data?.push_top_n ?? 10} 只
+          执行所有启用方案 (含周末节假日) · 命中 0 只默认不推送 · 卡片列前 {data?.push_top_n ?? 10} 只
         </span>
         {timeDraft && timeDraft !== hm && (
           <button type="button" onClick={() => setTime.mutate(timeDraft)}
@@ -530,6 +539,7 @@ function PlansPanel({
           <thead>
             <tr className="text-muted">
               <th className="text-left font-normal pb-1 w-12">启用</th>
+              <th className="text-left font-normal pb-1 w-20" title="命中 0 只时也推送一条「今日无命中」提示">无命中提示</th>
               <th className="text-left font-normal pb-1">方案</th>
               <th className="text-left font-normal pb-1">条件</th>
               <th className="text-left font-normal pb-1">上次运行</th>
@@ -542,7 +552,15 @@ function PlansPanel({
               return (
                 <tr key={p.id} className={`border-t border-border/60 ${p.enabled ? '' : 'opacity-50'}`}>
                   <td className="py-1">
-                    <input type="checkbox" checked={p.enabled} onChange={() => toggle.mutate(p)} />
+                    <input type="checkbox" checked={p.enabled} onChange={() => patch.mutate({ p, change: { enabled: !p.enabled } })} />
+                  </td>
+                  <td className="py-1">
+                    <input
+                      type="checkbox"
+                      checked={p.notify_empty}
+                      title="命中 0 只时也推送一条「今日无命中」提示"
+                      onChange={() => patch.mutate({ p, change: { notify_empty: !p.notify_empty } })}
+                    />
                   </td>
                   <td className="py-1 pr-2 whitespace-nowrap text-foreground">{p.name}</td>
                   <td className="py-1 pr-2 text-muted">{p.summary}</td>

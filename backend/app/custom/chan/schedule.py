@@ -3,7 +3,7 @@
 使用者确认的口径 (2026-12-01):
 - 多套方案, 每套有自己的名字、条件与启用开关; 每套推送一张飞书卡片;
 - **每天都跑** (含周末、节假日; 非交易日结果与前一交易日相同);
-- 命中 0 只**不推送**;
+- 命中 0 只**不推送** (每套方案可开 ``notify_empty``, 改为推送一条「今日无命中」提示, 2026-12-06);
 - 卡片最多列 **前 10 只** (排序同选股页), 注明总命中数。
 
 调度: 缠论扩展自带一个 ``BackgroundScheduler`` (线程版, daemon), 不改核心盘后管道。
@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -61,9 +62,11 @@ class ScreenPlan:
     require_segment_pivot: bool = False
     max_signal_age: int = 0
     symbols: list[str] = field(default_factory=list)
+    # 命中 0 只时也推送一条「今日无命中」提示 (默认关, 即命中 0 只不推送)
+    notify_empty: bool = False
     # 运行记录 (每次执行后更新)
     last_run_at: str | None = None
-    last_status: str | None = None     # pushed / no_match / skipped / failed
+    last_status: str | None = None     # pushed / notified (无命中已提示) / no_match / skipped / failed
     last_matched: int | None = None
     last_message: str | None = None
 
@@ -235,18 +238,40 @@ def build_card_markdown(plan: ScreenPlan, result: dict, names: dict[str, str]) -
     return "\n".join(lines)
 
 
+def build_empty_card_markdown(plan: ScreenPlan) -> str:
+    """命中 0 只时的提示卡片正文 (开启 notify_empty 时推送)。"""
+    return (
+        f"条件: {describe_conditions(plan)}\n\n"
+        "今日没有符合条件的标的。定时任务已正常运行。"
+    )
+
+
 # ================================================================
 # 执行
 # ================================================================
 
 
-def run_plan(repo, data_dir: Path, plan: ScreenPlan, *, push: bool = True) -> dict:
+# 定时任务推送失败后的补发间隔 (秒)。飞书在整点 / 半点限流 (code 11232, 2026-12-02
+# 18:00 实测), 项目公共推送层对业务错误不重试 —— 只在定时选股这里补发, 不影响其它推送。
+SCHEDULED_PUSH_RETRY_DELAYS: tuple[float, ...] = (60, 180)
+
+
+def run_plan(
+    repo,
+    data_dir: Path,
+    plan: ScreenPlan,
+    *,
+    push: bool = True,
+    retry_delays: tuple[float, ...] = (),
+) -> dict:
     """执行一套方案: 扫描 → (命中 > 0 时) 推送飞书 → 记录运行结果。
 
     返回 ``{"status", "matched", "message", "as_of"}``。``push=False`` 只扫描不推送
     (页面「试运行」用)。异常不外抛, 记为 failed (定时任务不因单个方案失败中断)。
+    ``retry_delays``: 推送失败后依次等待这些秒数再补发 (定时任务用; 页面「立即推送」
+    不补发, 避免请求等几分钟)。
     """
-    from app.services import preferences, webhook_adapter
+    from app.services import preferences
 
     status, matched, message, as_of = "failed", None, "", None
     try:
@@ -258,26 +283,37 @@ def run_plan(repo, data_dir: Path, plan: ScreenPlan, *, push: bool = True) -> di
         )
         result = scan_market(repo, query)
         matched, as_of = result["total_matched"], result.get("as_of")
-        if matched == 0:
+        empty = matched == 0
+        if empty and not plan.notify_empty:
             status, message = "no_match", f"数据截至 {as_of}, 无命中, 未推送"
         elif not push:
-            status, message = "dry_run", f"数据截至 {as_of}, 命中 {matched} 只 (试运行, 未推送)"
+            status, message = "dry_run", (
+                f"数据截至 {as_of}, 无命中 (试运行, 未推送提示)" if empty
+                else f"数据截至 {as_of}, 命中 {matched} 只 (试运行, 未推送)"
+            )
         else:
             url = preferences.get_feishu_webhook_url()
+            what = "无命中" if empty else f"命中 {matched} 只"
             if not url:
-                status, message = "skipped", f"命中 {matched} 只, 但未配置飞书 Webhook (设置 → 监控)"
+                status, message = "skipped", f"{what}, 但未配置飞书 Webhook (设置 → 监控)"
             else:
-                names = repo.get_name_map([m["symbol"] for m in result["matches"][:PUSH_TOP_N]])
-                body = build_card_markdown(plan, result, names)
-                ok = webhook_adapter.send_feishu_card(
-                    url,
-                    f"缠论选股 · {plan.name}",
-                    f"{as_of} · 命中 {matched} 只",
-                    body,
-                    preferences.get_feishu_webhook_secret(),
+                if empty:
+                    subtitle = f"{as_of} · 今日无命中"
+                    body = build_empty_card_markdown(plan)
+                else:
+                    subtitle = f"{as_of} · 命中 {matched} 只"
+                    names = repo.get_name_map([m["symbol"] for m in result["matches"][:PUSH_TOP_N]])
+                    body = build_card_markdown(plan, result, names)
+                ok, attempts = _send_with_retry(
+                    plan, url, preferences.get_feishu_webhook_secret(), subtitle, body, retry_delays,
                 )
-                status = "pushed" if ok else "failed"
-                message = f"命中 {matched} 只, 飞书推送{'成功' if ok else '失败 (见后端日志)'}"
+                tries = f" (第 {attempts} 次发送)" if attempts > 1 else ""
+                if ok:
+                    status = "notified" if empty else "pushed"
+                    message = f"{what}, 飞书{'已推送提示' if empty else '推送成功'}{tries}"
+                else:
+                    status = "failed"
+                    message = f"{what}, 飞书推送失败, 已发送 {attempts} 次 (见后端日志)"
     except Exception as exc:  # 定时任务不能因单个方案崩溃
         logger.exception("chan screen plan %s failed", plan.id)
         status, message = "failed", f"执行出错: {exc}"
@@ -287,11 +323,33 @@ def run_plan(repo, data_dir: Path, plan: ScreenPlan, *, push: bool = True) -> di
     return {"status": status, "matched": matched, "message": message, "as_of": as_of}
 
 
+def _send_with_retry(
+    plan: ScreenPlan,
+    url: str,
+    secret: str,
+    subtitle: str,
+    body: str,
+    retry_delays: tuple[float, ...],
+) -> tuple[bool, int]:
+    """发送一张卡片; 失败后按 ``retry_delays`` 依次等待再补发。返回 (是否成功, 发送次数)。"""
+    from app.services import webhook_adapter
+
+    attempts = 0
+    for delay in (0.0, *retry_delays):
+        if delay:
+            logger.info("chan screen plan %s: 推送失败, %.0f 秒后补发", plan.id, delay)
+            time.sleep(delay)
+        attempts += 1
+        if webhook_adapter.send_feishu_card(url, f"缠论选股 · {plan.name}", subtitle, body, secret):
+            return True, attempts
+    return False, attempts
+
+
 def run_all_enabled(repo, data_dir: Path) -> None:
     plans = [p for p in list_plans(data_dir) if p.enabled]
     logger.info("chan screen daily: %d enabled plans", len(plans))
     for plan in plans:
-        run_plan(repo, data_dir, plan)
+        run_plan(repo, data_dir, plan, retry_delays=SCHEDULED_PUSH_RETRY_DELAYS)
 
 
 # ================================================================
