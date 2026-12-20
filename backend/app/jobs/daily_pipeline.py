@@ -1236,6 +1236,19 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     # 默认关闭 —— 仅当用户在复盘页开启时才注册 job。
     # 复用 recap_market_once(非流式) + market_recap_reports.save_report(落盘)。
     # quote_service / depth_service 通过 _get_app_state() 延迟取用。
+    # 多周期分钟K (5m / 30m) 增量同步: 每个交易日 17:30 (17:00 盘后管道之后),
+    # 从已存最新日期拉到当天, 漏掉的交易日自动补上。独立目录 kline_minute_{5m,30m},
+    # 不占重任务执行槽, 不与日K / enriched 写入冲突。
+    scheduler.add_job(
+        _run_minute_bars_sync,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=17, minute=30, timezone="Asia/Shanghai"),
+        id="minute_bars_sync",
+        misfire_grace_time=3600,
+        coalesce=True,
+        max_instances=1,
+        replace_existing=True,
+    )
+
     review_sched = preferences.get_review_schedule()
     if review_sched["enabled"]:
         _register_review_job(scheduler, repo, review_sched["hour"], review_sched["minute"])
@@ -1247,6 +1260,24 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                 inst_sched["hour"], inst_sched["minute"], sched["hour"], sched["minute"],
                 depth_sched["hour"], depth_sched["minute"])
     return scheduler
+
+
+def _run_minute_bars_sync() -> None:
+    """定时: 多周期分钟K增量同步 (只在交易日运行; 无分钟K权限时跳过)。"""
+    from app.services import minute_bars_sync
+    from app.services.trading_day import is_trading_day
+
+    if is_trading_day() is False:
+        logger.info("minute_bars_sync skipped: 非交易日")
+        return
+    if not minute_bars_sync.has_minute_capability():
+        logger.info("minute_bars_sync skipped: 无 kline.minute.batch 权限")
+        return
+    try:
+        for r in minute_bars_sync.run_incremental(Path(settings.data_dir)):
+            logger.info("minute_bars_sync: %s", r.summary())
+    except Exception:  # 定时任务不能因分钟K失败影响其它调度
+        logger.exception("minute_bars_sync failed")
 
 
 # app_state 延迟引用(start_scheduler 在 lifespan 早期调用, app.state 可能还没就绪)
