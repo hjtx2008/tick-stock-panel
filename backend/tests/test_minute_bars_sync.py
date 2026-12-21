@@ -99,3 +99,58 @@ def test_unsupported_period_rejected(tmp_path) -> None:
 
     with pytest.raises(ValueError):
         mbs.sync_period(tmp_path, _syms(1), "1m", date(2026, 11, 2), date(2026, 11, 2), client=_FakeClient())
+
+
+def _m1(rows: list[tuple[str, str, float, float, float, float, float]]) -> pl.DataFrame:
+    return pl.DataFrame(
+        {"symbol": [r[0] for r in rows], "datetime": [datetime(2026, 12, 18, *map(int, r[1].split(":"))) for r in rows],
+         "open": [r[2] for r in rows], "high": [r[3] for r in rows], "low": [r[4] for r in rows],
+         "close": [r[5] for r in rows], "volume": [r[6] for r in rows]}
+    )
+
+
+def test_rebuild_first_bars_drops_zero_volume_placeholder() -> None:
+    """真实样例 300076.SZ 2026-12-18: 09:30 为占位 (量 0, 价 = 昨收 3.63), 日K 开 3.68。"""
+    m1 = _m1([
+        ("300076.SZ", "09:30", 3.63, 3.63, 3.63, 3.63, 0),
+        ("300076.SZ", "09:31", 3.68, 3.70, 3.66, 3.70, 257),
+        ("300076.SZ", "09:35", 3.67, 3.68, 3.67, 3.68, 684),
+        ("300076.SZ", "09:50", 3.70, 3.75, 3.69, 3.74, 300),
+        ("300076.SZ", "10:05", 3.74, 3.80, 3.74, 3.79, 100),   # 不属于第一根 30m
+    ])
+    out = mbs.rebuild_first_bars(m1, {"300076.SZ": 3.68}, date(2026, 12, 18))
+    r5 = out["5m"].row(0, named=True)
+    assert (r5["open"], r5["high"], r5["low"]) == (3.68, 3.70, 3.66)       # 假低点 3.63 去掉
+    assert r5["datetime"] == datetime(2026, 12, 18, 9, 35)
+    r30 = out["30m"].row(0, named=True)
+    assert (r30["open"], r30["high"], r30["low"]) == (3.68, 3.75, 3.66)
+    assert r30["datetime"] == datetime(2026, 12, 18, 10, 0)
+
+
+def test_rebuild_first_bars_keeps_real_auction_bar_and_includes_open() -> None:
+    """09:30 有成交 (正常集合竞价) 时保留; 开盘价总在高低范围内。"""
+    m1 = _m1([("600000.SH", "09:30", 10.0, 10.0, 10.0, 10.0, 500), ("600000.SH", "09:31", 10.1, 10.2, 10.05, 10.2, 300)])
+    r = mbs.rebuild_first_bars(m1, {"600000.SH": 10.0}, date(2026, 12, 18))["5m"].row(0, named=True)
+    assert (r["open"], r["high"], r["low"]) == (10.0, 10.2, 10.0)
+
+
+def test_drop_halt_days() -> None:
+    df = pl.DataFrame({"symbol": ["A", "A", "B", "B"],
+                       "datetime": [datetime(2026, 12, 18, 10), datetime(2026, 12, 18, 15)] * 2,
+                       "volume": [0.0, 0.0, 5.0, 0.0]})
+    assert mbs.drop_halt_days(df)["symbol"].unique().to_list() == ["B"]
+
+
+def test_patch_first_bars_only_touches_first_bar(tmp_path) -> None:
+    day = date(2026, 12, 18)
+    part = mbs.minute_dir(tmp_path, "5m") / f"date={day}" / "part.parquet"
+    part.parent.mkdir(parents=True)
+    pl.DataFrame({"symbol": ["X", "X"], "datetime": [datetime(2026, 12, 18, 9, 35), datetime(2026, 12, 18, 9, 40)],
+                  "open": [1.0, 2.0], "high": [1.5, 2.5], "low": [0.5, 1.5], "close": [1.2, 2.2],
+                  "volume": [10.0, 20.0], "amount": [1.0, 2.0]}).write_parquet(part)
+    fix = {"5m": pl.DataFrame({"symbol": ["X"], "datetime": [datetime(2026, 12, 18, 9, 35)],
+                               "open": [1.1], "high": [1.6], "low": [0.9]}), "30m": pl.DataFrame()}
+    assert mbs._patch_first_bars(tmp_path, day, fix) == 1
+    got = pl.read_parquet(part).sort("datetime")
+    assert got.row(0, named=True)["open"] == 1.1 and got.row(0, named=True)["close"] == 1.2
+    assert got.row(1, named=True)["open"] == 2.0

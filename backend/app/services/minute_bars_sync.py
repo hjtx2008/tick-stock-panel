@@ -97,6 +97,14 @@ def _ms(d: date, end_of_day: bool = False) -> int:
     return int(t.timestamp() * 1000)
 
 
+def drop_halt_days(df: pl.DataFrame) -> pl.DataFrame:
+    """剔除停牌日: TickFlow 在停牌日也给出全天成交量为 0 的平价 K 线, 日 K 不收这些日子, 这里同口径剔除。"""
+    if df.is_empty() or "volume" not in df.columns:
+        return df
+    day = pl.col("datetime").dt.date()
+    return df.filter(pl.col("volume").sum().over(["symbol", day]) > 0)
+
+
 def _fetch_chunk(tf, symbols: list[str], period: str, seg: tuple[date, date],
                  limiter: _RateLimiter) -> pl.DataFrame:
     """拉一批标的一个时间段; 失败重试 RETRIES 次, 仍失败抛出最后的异常。"""
@@ -115,7 +123,7 @@ def _fetch_chunk(tf, symbols: list[str], period: str, seg: tuple[date, date],
             if df.is_empty():
                 return df
             cols = ["symbol", "datetime", "open", "high", "low", "close", "volume", "amount"]
-            return df.select([c for c in cols if c in df.columns])
+            return drop_halt_days(df.select([c for c in cols if c in df.columns]))
         except Exception as exc:  # 网络 / 超时 / 限流: 退避后重试
             last = exc
             if attempt < RETRIES:
@@ -199,15 +207,24 @@ def incremental_start(data_dir: Path, period: str, today: date) -> date:
     return min(last, today)
 
 
-def _universe(data_dir: Path) -> list[str]:
-    """标的池 = 最近一个交易日的日 K 里出现的股票 (与日 K 同一口径)。"""
+def _universe(data_dir: Path, start: date, end: date) -> list[str]:
+    """标的池 = [start, end] 内出现过日 K 的所有股票。
+
+    不能只取最近一天的名单: 区间内退市的股票、最近一天停牌的股票会被漏掉
+    (2026-12-20 首次补历史即因此漏了 14 只)。
+    """
     base = Path(data_dir) / "kline_daily"
-    days = sorted(p for p in base.iterdir() if p.name.startswith("date=")) if base.is_dir() else []
-    for p in reversed(days):
+    if not base.is_dir():
+        return []
+    syms: set[str] = set()
+    for p in base.iterdir():
+        if not p.name.startswith("date="):
+            continue
+        d = date.fromisoformat(p.name.split("=", 1)[1])
         part = p / "part.parquet"
-        if part.exists():
-            return sorted(pl.read_parquet(part, columns=["symbol"])["symbol"].unique().to_list())
-    return []
+        if start <= d <= end and part.exists():
+            syms.update(pl.read_parquet(part, columns=["symbol"])["symbol"].to_list())
+    return sorted(syms)
 
 
 def run_incremental(data_dir: Path, *, today: date | None = None, rpm: int | None = None) -> list[SyncResult]:
@@ -219,16 +236,140 @@ def run_incremental(data_dir: Path, *, today: date | None = None, rpm: int | Non
         return []
     try:
         today = today or cn_today()
-        symbols = _universe(data_dir)
         if rpm is None:
             rpm = _minute_rpm()
         results = []
+        starts = []
         for period in PERIODS:
             start = incremental_start(data_dir, period, today)
+            starts.append(start)
+            symbols = _universe(data_dir, start, today)
             results.append(sync_period(data_dir, symbols, period, start, today, rpm=rpm))
+        fixed = repair_first_bars(data_dir, min(starts), today, rpm=rpm)
+        logger.info("分钟K 开盘第一根修正: %d 个 (股票, 日)", fixed)
         return results
     finally:
         _SYNC_LOCK.release()
+
+
+# 每个周期当天第一根 K 线的结束时刻 (A 股 09:30 开盘)
+_FIRST_BAR_END = {"5m": "09:35", "30m": "10:00"}
+
+
+def _first_bar_candidates(data_dir: Path, day: date) -> set[str]:
+    """当天各周期第一根开盘价与日 K 不一致、或最高 / 最低超出日 K 范围的股票 (疑似混入了 09:30 占位 K 线)。"""
+    daily = Path(data_dir) / "kline_daily" / f"date={day}" / "part.parquet"
+    if not daily.exists():
+        return set()
+    opens = pl.read_parquet(daily, columns=["symbol", "open", "high", "low"]).rename(
+        {"open": "day_open", "high": "day_high", "low": "day_low"})
+    out: set[str] = set()
+    for period in PERIODS:
+        part = minute_dir(data_dir, period) / f"date={day}" / "part.parquet"
+        if not part.exists():
+            continue
+        first = (pl.read_parquet(part).sort("datetime").group_by("symbol")
+                 .agg(pl.col("open").first(), pl.col("high").first(), pl.col("low").first())
+                 .join(opens, on="symbol"))
+        out.update(first.filter(
+            ((pl.col("open") - pl.col("day_open")).abs() > 0.0051)
+            | (pl.col("high") > pl.col("day_high") + 0.0051)      # 第一根超出当天日 K 范围
+            | (pl.col("low") < pl.col("day_low") - 0.0051)
+        )["symbol"].to_list())
+    return out
+
+
+def rebuild_first_bars(m1: pl.DataFrame, day_open: dict[str, float], day: date) -> dict[str, pl.DataFrame]:
+    """由当天 1 分钟 K 重算各周期第一根 (纯函数, 便于测试)。
+
+    TickFlow 部分股票的 09:30 那根是占位 K 线 (成交量 0, 价格 = 昨收), 5m / 30m
+    第一根把它合并进来, 导致开盘价变成昨收, 跳空日还会多出一个假的最高 / 最低价。
+    这里去掉成交量为 0 的 09:30 那根, 开盘价取日 K 开盘价 (交易所口径),
+    最高 / 最低 = 剩余 1 分钟 K 的最高 / 最低 (并包含开盘价)。收盘、成交量、成交额不变。
+    返回 {period: DataFrame[symbol, datetime, open, high, low]}。
+    """
+    if m1.is_empty():
+        return {p: pl.DataFrame() for p in PERIODS}
+    hm = pl.col("datetime").dt.strftime("%H:%M")
+    real = m1.filter(~((hm == "09:30") & (pl.col("volume") <= 0)))
+    out: dict[str, pl.DataFrame] = {}
+    for period, end in _FIRST_BAR_END.items():
+        ts = datetime.combine(day, datetime.strptime(end, "%H:%M").time())
+        bars = real.filter(hm <= end)
+        g = bars.group_by("symbol").agg(pl.col("high").max(), pl.col("low").min())
+        g = g.with_columns(
+            pl.col("symbol").replace_strict(day_open, default=None, return_dtype=pl.Float64).alias("open"),
+            pl.lit(ts).cast(pl.Datetime("us")).alias("datetime"),
+        ).filter(pl.col("open").is_not_null())
+        out[period] = g.select(
+            "symbol", "datetime", "open",
+            pl.max_horizontal("high", "open").alias("high"),
+            pl.min_horizontal("low", "open").alias("low"),
+        )
+    return out
+
+
+def _patch_first_bars(data_dir: Path, day: date, fixes: dict[str, pl.DataFrame]) -> int:
+    n = 0
+    for period, fix in fixes.items():
+        part = minute_dir(data_dir, period) / f"date={day}" / "part.parquet"
+        if fix.is_empty() or not part.exists():
+            continue
+        cur = pl.read_parquet(part)
+        fix = fix.with_columns(pl.col("datetime").cast(cur.schema["datetime"]))
+        new = (cur.join(fix.rename({c: f"_f_{c}" for c in ("open", "high", "low")}), on=["symbol", "datetime"], how="left")
+               .with_columns(*[pl.coalesce(f"_f_{c}", c).cast(cur.schema[c]).alias(c) for c in ("open", "high", "low")])
+               .select(cur.columns))
+        n += fix.join(cur, on=["symbol", "datetime"], how="semi").height
+        from app.services.kline_sync import _atomic_write_parquet
+
+        _atomic_write_parquet(new, part)
+    return n
+
+
+def repair_first_bars(data_dir: Path, start: date, end: date, *, rpm: int = 30, client=None) -> int:
+    """修正 [start, end] 每天各周期第一根 K 线; 返回修正的 (股票, 日) 数。
+
+    只对第一根开盘价与日 K 不一致的股票补拉当天 1 分钟 K (约占 1%), 每次 100 只。
+    """
+    from app.services.kline_sync import _compact_klines_to_df, _normalize_minute
+
+    start = max(start, EARLIEST)
+    if client is None:
+        from app.tickflow.client import get_client
+
+        client = get_client()
+    limiter = _RateLimiter(max(1, rpm - 2))
+    fixed = 0
+    d = start
+    while d <= end:
+        cands = sorted(_first_bar_candidates(data_dir, d))
+        if cands:
+            daily = pl.read_parquet(Path(data_dir) / "kline_daily" / f"date={d}" / "part.parquet",
+                                    columns=["symbol", "open"])
+            day_open = dict(zip(daily["symbol"].to_list(), daily["open"].to_list(), strict=True))
+            frames = []
+            for i in range(0, len(cands), SYMBOLS_PER_REQUEST):
+                chunk = cands[i:i + SYMBOLS_PER_REQUEST]
+                for attempt in range(RETRIES + 1):
+                    limiter.wait()
+                    try:
+                        raw = client.klines.batch(chunk, period="1m", adjust="none", start_time=_ms(d),
+                                                  end_time=_ms(d, end_of_day=True), count=10000,
+                                                  as_dataframe=False, show_progress=False)
+                        frames.append(_normalize_minute(_compact_klines_to_df(raw)))
+                        break
+                    except Exception as exc:
+                        if attempt == RETRIES:
+                            logger.warning("开盘第一根修正 %s 1m 拉取失败 (%d 只): %s", d, len(chunk), exc)
+                        else:
+                            time.sleep(3 * (attempt + 1))
+            m1 = pl.concat([f for f in frames if not f.is_empty()], how="diagonal_relaxed") if frames else pl.DataFrame()
+            n = _patch_first_bars(data_dir, d, rebuild_first_bars(m1, day_open, d))
+            fixed += n
+            logger.info("开盘第一根修正 %s: 候选 %d 只, 修正 %d 根", d, len(cands), n)
+        d += timedelta(days=1)
+    return fixed
 
 
 def _minute_rpm() -> int:
@@ -260,10 +401,13 @@ __all__ = [
     "EARLIEST",
     "PERIODS",
     "SyncResult",
+    "drop_halt_days",
     "has_minute_capability",
     "incremental_start",
     "latest_stored_date",
     "minute_dir",
+    "rebuild_first_bars",
+    "repair_first_bars",
     "run_incremental",
     "sync_period",
 ]
