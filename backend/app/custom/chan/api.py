@@ -38,7 +38,13 @@ _CONTEXT: ExtensionContext | None = None
 # 交易日 ≈ 日历日 * 1.45 (含周末); 再留一点缓冲
 _CALENDAR_PER_TRADING_DAY = 1.5
 _MIN_BARS = 30
-_MAX_DAYS = 500
+# 日线缠论结构统一在最近 ANALYSIS_DAYS 个交易日上计算 (2026-12-26)。
+# ``days`` 参数 (120 / 250 / 500) 只决定显示范围, 不再决定计算样本:
+# 先裁样本再计算时, 样本开头切在旧中枢中间会改变后面的中枢划分与买卖点
+# (例: 603893.SH 2026-11-23 的三买, 500 日有、250 日没有)。
+ANALYSIS_DAYS = 750
+# days 参数上限 = 计算样本长度 (前端请求结构 / 选股时直接传 750)
+_MAX_DAYS = ANALYSIS_DAYS
 
 router = APIRouter(prefix="/api/chan", tags=["chan"])
 
@@ -305,7 +311,7 @@ def get_structure(
         raise HTTPException(status_code=400, detail=f"未知 price_mode: {price_mode}")
 
     repo = _repository()
-    bars, asset_type = _load_bars(repo, symbol, days if lv == ChanLevel.DAY else None)
+    bars, asset_type = _load_bars(repo, symbol, ANALYSIS_DAYS if lv == ChanLevel.DAY else None)
     factors = _load_factors(repo, symbol, asset_type)
 
     params = ChanParams(
@@ -321,9 +327,25 @@ def get_structure(
     include_set = {part.strip() for part in include.split(",") if part.strip()}
     payload = _serialize(structure, include_set)
     payload["asset_type"] = asset_type
+    payload["analysis_days"] = ANALYSIS_DAYS if lv == ChanLevel.DAY else None
+    payload["view_days"] = days if lv == ChanLevel.DAY else None
+    payload["view_from"] = _view_from(repo, structure.dates, days) if lv == ChanLevel.DAY else None
     if len(structure.dates) < _MIN_BARS:
         payload["summary"]["status"] = "insufficient_data"
     return payload
+
+
+def _view_from(repo, dates: list[str], days: int) -> str | None:
+    """显示范围起点: 全市场最近 ``days`` 个交易日的第一天 (与旧版样本起点同一口径)。
+
+    取不到交易日历时退回该标的自身最近 ``days`` 根。
+    """
+    if not dates:
+        return None
+    window = market_window_dates(repo.store.data_dir / "kline_daily_enriched", days)
+    if window:
+        return max(window[0], dates[0])
+    return dates[max(0, len(dates) - days)]
 
 
 def _nested_node_payload(node: NestedNode) -> dict:
@@ -350,7 +372,8 @@ def get_nested(
 ) -> dict:
     """区间套: 月线 → 周线 → 日线 逐级套背驰 (只展示, 不进选股与信号)。
 
-    周线、月线取全部历史; 日线取最近 ``days`` 个交易日 (与日线结构页同一窗口)。
+    周线、月线取全部历史; 日线在最近 ``ANALYSIS_DAYS`` 个交易日上计算 (与日线结构页同口径),
+    ``days`` 只是显示范围。
     ``higher_strokes`` 供日线图叠加高级别笔; ``chains`` 为各条链的根节点。
     """
     if price_mode not in ("qfq", "raw", "hfq"):
@@ -359,10 +382,10 @@ def get_nested(
     repo = _repository()
     full, asset_type = _load_bars(repo, symbol, None)
     factors = _load_factors(repo, symbol, asset_type)
-    # 日线窗口与日线结构页同口径 (全市场最近 days 个交易日); 从全量历史里切, 不再二次扫盘
-    window = market_window_dates(repo.store.data_dir / "kline_daily_enriched", days)
+    # 日线与结构页同口径: 在最近 ANALYSIS_DAYS 个交易日上计算 (days 只是显示范围)
+    window = market_window_dates(repo.store.data_dir / "kline_daily_enriched", ANALYSIS_DAYS)
     daily = (
-        full.filter(pl.col("date").cast(pl.Utf8) >= window[0]) if window else full.tail(days)
+        full.filter(pl.col("date").cast(pl.Utf8) >= window[0]) if window else full.tail(ANALYSIS_DAYS)
     )
 
     structures: dict[ChanLevel, ChanStructure] = {}
@@ -418,7 +441,7 @@ class ScreenPlanIn(BaseModel):
     require_divergence: bool = False
     require_segment_divergence: bool = False
     require_segment_pivot: bool = False
-    max_signal_age: int = Field(0, ge=0, le=_MAX_DAYS)
+    max_signal_age: int = Field(0, ge=0, le=500)
     symbols: list[str] = Field(default_factory=list)
     notify_empty: bool = False
     """命中 0 只时也推送一条「今日无命中」提示。"""
@@ -558,7 +581,7 @@ def screen(request: ChanScreenRequest) -> dict:
         max_signal_age=request.max_signal_age,
     )
     query = ChanScreenQuery(
-        days=request.days,
+        days=ANALYSIS_DAYS,  # 与结构页同一计算样本; request.days 不再决定样本 (兼容旧请求)
         symbols=tuple(request.symbols) if request.symbols else None,
         conditions=conditions,
         limit=request.limit,

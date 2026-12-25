@@ -13,6 +13,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.custom.chan import api as chan_api
 from app.extensions.contracts import ExtensionContext
 from app.extensions.loader import configure_backend_extensions, start_backend_extensions
 
@@ -266,8 +267,9 @@ def _market_partitions(root: Path, dates: list[str], empty: set[str] = frozenset
     return root
 
 
-def test_structure_window_matches_market_window_for_suspended_stock(tmp_path) -> None:
-    """详情页与选股器同用「全市场最近 N 个交易日」: 停牌股起点不得因停牌往前漂。"""
+def test_structure_view_window_matches_market_window_for_suspended_stock(tmp_path) -> None:
+    """计算样本固定为 ANALYSIS_DAYS; days 只决定显示起点 view_from (全市场最近 N 个交易日),
+    停牌股的显示起点不得因停牌往前漂。"""
     from app.custom.chan.screener import market_window_dates
 
     full = _bars(140)
@@ -282,9 +284,19 @@ def test_structure_window_matches_market_window_for_suspended_stock(tmp_path) ->
     body = _client_for(_FakeRepo(stock_bars, data_dir=data_dir)).get(
         "/api/chan/structure", params={"symbol": "000001.SZ", "days": 100}
     ).json()
-    assert body["dates"][0] == window[0]
-    assert body["dates"][-1] == window[-1]
-    assert len(body["dates"]) == 90  # 100 个交易日 - 10 天停牌
+    # 计算样本 = 全部 130 根 (少于 ANALYSIS_DAYS), 不再被 days 裁掉
+    assert body["dates"][0] == market_dates[0] and len(body["dates"]) == 130
+    assert body["analysis_days"] == chan_api.ANALYSIS_DAYS and body["view_days"] == 100
+    assert body["view_from"] == window[0]
+
+
+def test_display_days_do_not_change_structure(client: TestClient) -> None:
+    """同一只股票, 显示 30 / 120 日得到完全相同的笔、中枢和买卖点 (只有 view_from 不同)。"""
+    a = client.get("/api/chan/structure", params={"symbol": "000001.SZ", "days": 30}).json()
+    b = client.get("/api/chan/structure", params={"symbol": "000001.SZ", "days": 120}).json()
+    for key in ("dates", "strokes", "segments", "pivots", "signals"):
+        assert a[key] == b[key], key
+    assert a["view_from"] > b["view_from"]
 
 
 def test_market_window_skips_partitions_without_parquet(tmp_path) -> None:
@@ -329,3 +341,11 @@ def test_nested_endpoint_contract(client: TestClient) -> None:
         assert chain["level"] in ("1M", "1w")
         assert chain["scope"] in ("trend", "consolidation")
         assert chain["depth"] >= 1
+
+
+def test_frontend_analysis_days_accepted_over_http(client: TestClient) -> None:
+    """前端按 ANALYSIS_DAYS (750) 请求结构与选股, 不能被参数校验挡掉 (422)。"""
+    resp = client.get("/api/chan/structure", params={"symbol": "000001.SZ", "days": chan_api.ANALYSIS_DAYS})
+    assert resp.status_code == 200, resp.text
+    resp = client.get("/api/chan/structure", params={"symbol": "000001.SZ", "days": chan_api.ANALYSIS_DAYS + 1})
+    assert resp.status_code == 422

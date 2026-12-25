@@ -86,8 +86,8 @@ class ScreenPlan:
             raise ValueError("方案名称不能为空")
         if len(self.name) > 40:
             raise ValueError("方案名称最多 40 个字")
-        if not 30 <= self.days <= 500:
-            raise ValueError("days 须在 30 ~ 500 之间")
+        if not 30 <= self.days <= 750:
+            raise ValueError("days 须在 30 ~ 750 之间")
         self.conditions().validate()
 
 
@@ -196,7 +196,9 @@ def _record_run(data_dir: Path, plan_id: str, status: str, matched: int | None, 
 
 def describe_conditions(plan: ScreenPlan) -> str:
     """一行条件摘要: 「250 日 · 一买/二买 · 下跌 · 趋势背驰 · 5 根内」。"""
-    parts = [f"{plan.days} 日"]
+    from app.custom.chan.api import ANALYSIS_DAYS
+
+    parts = [f"{ANALYSIS_DAYS} 日结构"]
     if plan.signal_kinds:
         parts.append("/".join(SIGNAL_LABEL.get(k, k) for k in plan.signal_kinds))
     if plan.trend:
@@ -275,8 +277,10 @@ def run_plan(
 
     status, matched, message, as_of = "failed", None, "", None
     try:
+        from app.custom.chan.api import ANALYSIS_DAYS
+
         query = ChanScreenQuery(
-            days=plan.days,
+            days=ANALYSIS_DAYS,  # 与结构页 / 选股页同一计算样本; plan.days 不再决定样本
             symbols=tuple(plan.symbols) if plan.symbols else None,
             conditions=plan.conditions(),
             limit=200,

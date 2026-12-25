@@ -18,6 +18,9 @@ import { QK } from '@/lib/queryKeys'
 /** 日历日 ≈ 交易日 × 1.45 —— 后端按交易日裁剪, 前端按日历日取窗口, 这里留一点缓冲 */
 const CALENDAR_PER_TRADING_DAY = 1.5
 
+/** 日线缠论结构的计算样本 (与后端 ANALYSIS_DAYS 一致); 下方「周期」只是显示范围 */
+const ANALYSIS_DAYS = 750
+
 const DAY_OPTIONS = [
   { value: 120, label: '120 日' },
   { value: 250, label: '250 日' },
@@ -208,10 +211,10 @@ export function ChanPage() {
 
   // 日线: 最近 N 日; 周线 / 月线: 全部历史 (结构也按全部历史合成)
   const kline = useQuery({
-    queryKey: isDaily ? QK.chanKline(symbol, days) : QK.chanKlineFull(symbol),
+    queryKey: isDaily ? QK.chanKline(symbol, ANALYSIS_DAYS) : QK.chanKlineFull(symbol),
     queryFn: () =>
       isDaily
-        ? api.klineDaily(symbol, Math.ceil(days * CALENDAR_PER_TRADING_DAY) + 30)
+        ? api.klineDaily(symbol, Math.ceil(ANALYSIS_DAYS * CALENDAR_PER_TRADING_DAY) + 30)
         : api.klineDaily(symbol, 120, {
             start: FULL_HISTORY_START,
             end: new Date().toISOString().slice(0, 10),
@@ -221,21 +224,39 @@ export function ChanPage() {
   })
 
   const chan = useQuery({
-    queryKey: QK.chanStructure(symbol, days, priceMode, undefined, level),
+    // 结构只按 750 日计算, 与显示范围无关 → 缓存键不含 days, 切换显示范围不重新请求
+    queryKey: QK.chanStructure(symbol, ANALYSIS_DAYS, priceMode, undefined, level),
     queryFn: () =>
-      api.chanStructure(symbol, days, priceMode, undefined, 'structure,signals,divergences', level),
+      api.chanStructure(symbol, ANALYSIS_DAYS, priceMode, undefined, 'structure,signals,divergences', level),
     enabled: !!symbol,
     staleTime: 60_000,
     retry: false,
   })
 
   const nested = useQuery({
-    queryKey: QK.chanNested(symbol, days, priceMode),
-    queryFn: () => api.chanNested(symbol, days, priceMode),
+    queryKey: QK.chanNested(symbol, ANALYSIS_DAYS, priceMode),
+    queryFn: () => api.chanNested(symbol, ANALYSIS_DAYS, priceMode),
     enabled: !!symbol && showNested,
     staleTime: 60_000,
     retry: false,
   })
+
+  // 显示范围起点: 全市场最近 days 个交易日的第一天 (结构仍按 750 日计算)。
+  // 后端只给出 days=750 时的 view_from, 这里按结构日期本地推: 该标的停牌日不在 dates 里,
+  // 与旧版「全市场最近 N 日」口径的差别只在停牌股, 可忽略。
+  const viewFrom: string | undefined = useMemo(() => {
+    if (!isDaily) return undefined
+    const ds = chan.data?.dates
+    if (!ds?.length) return undefined
+    return ds[Math.max(0, ds.length - days)]
+  }, [chan.data, days, isDaily])
+
+  // 图表初始只显示所选范围 (数据仍是完整 750 日, 往左拖动可看到更早的结构)
+  const lastDate = chan.data?.dates?.at(-1)
+  const displayRange = useMemo(
+    () => (viewFrom && lastDate ? { start: viewFrom, end: lastDate } : null),
+    [viewFrom, lastDate],
+  )
 
   const ohlc: OHLC[] = useMemo(() => {
     // 周线 / 月线: 先用前复权日 K 合成周期蜡烛, 再走与日线相同的口径换算
@@ -370,12 +391,14 @@ export function ChanPage() {
   }, [chan.data, ohlc])
 
   const summary = chan.data?.summary
-  const signals = chan.data?.signals ?? []
-  const pivots = chan.data?.pivots ?? []
-  const segmentPivots = chan.data?.segment_pivots ?? []
+  // 右栏列表只列显示范围内的结构 (结构本身按 750 日计算; 中枢跨过起点也列出)
+  const inView = (d: string) => !viewFrom || d >= viewFrom
+  const signals = (chan.data?.signals ?? []).filter(x => inView(x.date))
+  const pivots = (chan.data?.pivots ?? []).filter(p => inView(p.end_date))
+  const segmentPivots = (chan.data?.segment_pivots ?? []).filter(p => inView(p.end_date))
   const strokes = chan.data?.strokes ?? []
-  const divergences = (chan.data?.divergences ?? []).filter(d => d.diverged)
-  const segmentDivergences = (chan.data?.segment_divergences ?? []).filter(d => d.diverged)
+  const divergences = (chan.data?.divergences ?? []).filter(d => d.diverged && inView(d.date))
+  const segmentDivergences = (chan.data?.segment_divergences ?? []).filter(d => d.diverged && inView(d.date))
 
   const loading = !!symbol && (chan.isLoading || kline.isLoading)
   const errorText = chan.error instanceof Error ? chan.error.message : null
@@ -471,7 +494,9 @@ export function ChanPage() {
           )}
           <div className={`flex items-center gap-1 ${isDaily ? '' : 'opacity-40 pointer-events-none'}`}
                title={isDaily ? undefined : '周线 / 月线取全部历史, 不按日数裁剪'}>
-            <span className="text-[10px] text-muted">{isDaily ? '周期' : '全部历史'}</span>
+            <span className="text-[10px] text-muted" title={isDaily ? `结构固定按最近 ${ANALYSIS_DAYS} 个交易日计算, 这里只选择显示范围` : undefined}>
+              {isDaily ? '显示' : '全部历史'}
+            </span>
             {DAY_OPTIONS.map(opt => (
               <button
                 key={opt.value}
@@ -513,7 +538,7 @@ export function ChanPage() {
               <LinkedWeeklyChart
                 symbol={symbol}
                 priceMode={priceMode}
-                dailyFrom={chan.data?.dates?.[0]}
+                dailyFrom={viewFrom ?? chan.data?.dates?.[0]}
                 chains={nested.data?.chains ?? []}
                 syncRange={linkRange?.from === 'day' ? linkRange : null}
                 onRangeChange={(start, end) => setLinkRange({ start, end, from: 'week' })}
@@ -528,7 +553,7 @@ export function ChanPage() {
               height={linked ? 400 : 520}
               visibleBars="all"
               showMA={false}
-              syncRange={linked && linkRange?.from === 'week' ? linkRange : null}
+              syncRange={linked && linkRange?.from === 'week' ? linkRange : displayRange}
               onVisibleRangeChange={linked ? (start, end) => setLinkRange({ start, end, from: 'day' }) : undefined}
             />
             {!symbol && (

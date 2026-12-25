@@ -440,6 +440,12 @@ export interface ChanNestedResponse {
 export interface ChanStructureResponse {
   symbol: string
   asset_type?: string
+  /** 日线: 计算样本长度 (交易日, 固定 750); 周线 / 月线为 null */
+  analysis_days?: number | null
+  /** 日线: 请求的显示范围 (交易日); 只影响显示, 不影响结构 */
+  view_days?: number | null
+  /** 日线: 显示范围起点日期 (全市场最近 view_days 个交易日的第一天) */
+  view_from?: string | null
   price_mode: string
   adj_anchor_date: string | null
   level: string

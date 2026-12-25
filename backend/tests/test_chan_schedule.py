@@ -185,7 +185,7 @@ def test_notify_empty_pushes_hint_card(monkeypatch, tmp_path: Path) -> None:
     [(title, subtitle, body)] = sent
     assert title == "缠论选股 · 一买"
     assert subtitle == "2026-12-01 · 今日无命中"
-    assert "条件: 250 日 · 一买" in body and "没有符合条件的标的" in body
+    assert "条件: 750 日结构 · 一买" in body and "没有符合条件的标的" in body
     [p] = sm.list_plans(tmp_path)
     assert (p.last_status, p.last_matched) == ("notified", 0)
 

@@ -7,12 +7,6 @@ import { EmptyState } from '@/components/EmptyState'
 import { api, type ChanScreenMatch, type ChanScreenPlan, type ChanScreenPlanIn } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 
-const DAY_OPTIONS = [
-  { value: 120, label: '120 日' },
-  { value: 250, label: '250 日' },
-  { value: 500, label: '500 日' },
-]
-
 const SIGNAL_KINDS = [
   { value: 'b1', label: '一买' },
   { value: 'b2', label: '二买' },
@@ -98,7 +92,8 @@ function Chip({
  * 选出来的票点进详情页看到的结构与这里判定的完全一致。
  */
 export function ChanScreenPage() {
-  const [days, setDays] = useState(250)
+  // 计算样本固定为 750 日 (后端忽略 days, 字段保留只为兼容)
+  const days = 750
   const [signalKinds, setSignalKinds] = useState<string[]>([])
   const [trend, setTrend] = useState<string[]>([])
   const [scope, setScope] = useState<string[]>([])
@@ -143,7 +138,6 @@ export function ChanScreenPage() {
 
   /** 把一套方案的条件填回上方表单 (之后可修改并「更新」或另存) */
   const loadPlan = (p: ChanScreenPlan) => {
-    setDays(p.days)
     setSignalKinds(p.signal_kinds)
     setTrend(p.trend)
     setScope(p.divergence_scope)
@@ -174,11 +168,9 @@ export function ChanScreenPage() {
         <div className="rounded-card border border-border bg-elevated/30 p-3 space-y-2">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-[10px] text-muted w-16">样本</span>
-            {DAY_OPTIONS.map(opt => (
-              <Chip key={opt.value} active={days === opt.value} onClick={() => setDays(opt.value)}>
-                {opt.label}
-              </Chip>
-            ))}
+            <span className="text-xs text-secondary" title="与缠论结构页同一计算样本, 选股结论与结构页一致">
+              固定 750 日
+            </span>
             <span className="text-[10px] text-muted w-16 ml-2">买卖点</span>
             {SIGNAL_KINDS.map(opt => (
               <Chip
