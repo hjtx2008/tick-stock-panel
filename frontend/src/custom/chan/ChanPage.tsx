@@ -130,6 +130,31 @@ function clipStroke(
   }
 }
 
+/** 图上可单独开关的结构图层 (选择会记在浏览器里, 下次打开沿用) */
+const LAYER_OPTIONS = [
+  { key: 'strokes', label: '笔' },
+  { key: 'segments', label: '线段' },
+  { key: 'pivots', label: '笔中枢' },
+  { key: 'segmentPivots', label: '段中枢' },
+] as const
+
+type LayerKey = (typeof LAYER_OPTIONS)[number]['key']
+type Layers = Record<LayerKey, boolean>
+
+const LAYERS_STORAGE_KEY = 'chan.layers'
+const DEFAULT_LAYERS: Layers = { strokes: true, segments: true, pivots: true, segmentPivots: true }
+
+function loadLayers(): Layers {
+  try {
+    const raw = window.localStorage.getItem(LAYERS_STORAGE_KEY)
+    if (!raw) return DEFAULT_LAYERS
+    const saved = JSON.parse(raw) as Partial<Layers>
+    return { ...DEFAULT_LAYERS, ...saved }
+  } catch {
+    return DEFAULT_LAYERS
+  }
+}
+
 const PRICE_MODE_OPTIONS = [
   { value: 'qfq', label: '前复权' },
   { value: 'raw', label: '原始价' },
@@ -189,6 +214,13 @@ export function ChanPage() {
   const [days, setDays] = useState(250)
   const [priceMode, setPriceMode] = useState<PriceMode>('qfq')
   const [level, setLevel] = useState<ChanLevel>('1d')
+  const [layers, setLayers] = useState<Layers>(loadLayers)
+  const toggleLayer = (key: LayerKey) =>
+    setLayers(prev => {
+      const next = { ...prev, [key]: !prev[key] }
+      try { window.localStorage.setItem(LAYERS_STORAGE_KEY, JSON.stringify(next)) } catch { /* 隐私模式等写不进去时只在本次生效 */ }
+      return next
+    })
   const isDaily = level === '1d'
   // 区间套开关: 只在日线级别可用 (色带、高级别笔叠加在日线图上)
   const [nestedOn, setNestedOn] = useState(false)
@@ -310,14 +342,14 @@ export function ChanPage() {
     return {
       higherStrokes,
       nestedBands: nd ? flattenBands(nd.chains, from) : undefined,
-      strokes: (data.strokes ?? []).map(s => ({
+      strokes: (layers.strokes ? data.strokes ?? [] : []).map(s => ({
         startDate: s.start_date,
         startPrice: s.start_price,
         endDate: s.end_date,
         endPrice: s.end_price,
         direction: s.direction,
       })),
-      segments: (data.segments ?? []).map(s => ({
+      segments: (layers.segments ? data.segments ?? [] : []).map(s => ({
         startDate: s.start_date,
         startPrice: s.start_price,
         endDate: s.end_date,
@@ -326,7 +358,7 @@ export function ChanPage() {
         confirmed: s.confirmed,
       })),
       pivots: [
-        ...(data.pivots ?? []).map(p => ({
+        ...(layers.pivots ? data.pivots ?? [] : []).map(p => ({
           startDate: p.start_date,
           endDate: p.end_date,
           zg: p.zg,
@@ -335,7 +367,7 @@ export function ChanPage() {
           nestedLevel: p.nested_level,
         })),
         // 段级中枢复用同一条绘制通路, 用 nestedLevel=1 走青色画法
-        ...(data.segment_pivots ?? []).map(p => ({
+        ...(layers.segmentPivots ? data.segment_pivots ?? [] : []).map(p => ({
           startDate: p.start_date,
           endDate: p.end_date,
           zg: p.zg,
@@ -368,7 +400,7 @@ export function ChanPage() {
           diverged: d.diverged,
         })),
     }
-  }, [chan.data, nested.data, showNested, linked])
+  }, [chan.data, nested.data, showNested, linked, layers])
 
   // 买卖点文字错位排版 (通达信口径):
   //   买 一买 LOW×0.975 / 二买 ×0.985 / 三买 ×0.995
@@ -410,12 +442,16 @@ export function ChanPage() {
         subtitle={`${LEVEL_LABEL[level]}级别 · 包含处理 / 分型 / 成笔 / 线段 / 中枢 / 背驰 / 买卖点`}
         right={
           <div className="flex items-center gap-2 text-[10px] font-mono text-muted">
-            <span className="flex items-center gap-1"><i className="inline-block w-3 h-[2px] bg-[#C74040]" />上涨笔</span>
-            <span className="flex items-center gap-1"><i className="inline-block w-3 h-[2px] bg-[#2D9B65]" />下跌笔</span>
-            <span className="flex items-center gap-1"><i className="inline-block w-3 h-[3px] bg-[#C74040]" />线段</span>
-            <span className="flex items-center gap-1"><i className="inline-block w-3 h-2 bg-violet-500/30 border border-violet-500/60" />中枢</span>
-            <span className="flex items-center gap-1"><i className="inline-block w-3 h-2 bg-cyan-400/20 border border-cyan-400/60" />段中枢</span>
-            <span className="flex items-center gap-1"><i className="inline-block w-3 h-0 border-t border-dashed border-violet-500/70" />中轴</span>
+            {layers.strokes && (
+              <>
+                <span className="flex items-center gap-1"><i className="inline-block w-3 h-[2px] bg-[#C74040]" />上涨笔</span>
+                <span className="flex items-center gap-1"><i className="inline-block w-3 h-[2px] bg-[#2D9B65]" />下跌笔</span>
+              </>
+            )}
+            {layers.segments && <span className="flex items-center gap-1"><i className="inline-block w-3 h-[3px] bg-[#C74040]" />线段</span>}
+            {layers.pivots && <span className="flex items-center gap-1"><i className="inline-block w-3 h-2 bg-violet-500/30 border border-violet-500/60" />中枢</span>}
+            {layers.segmentPivots && <span className="flex items-center gap-1"><i className="inline-block w-3 h-2 bg-cyan-400/20 border border-cyan-400/60" />段中枢</span>}
+            {(layers.pivots || layers.segmentPivots) && <span className="flex items-center gap-1"><i className="inline-block w-3 h-0 border-t border-dashed border-violet-500/70" />中轴</span>}
             <span className="flex items-center gap-1"><i className="inline-block w-2 h-2 rotate-45 bg-[#FACC15]" />背驰</span>
             <span className="flex items-center gap-1"><i className="inline-block w-2 h-2 rounded-full bg-[#FB923C]" />段背驰</span>
             {showNested && (
@@ -513,6 +549,24 @@ export function ChanPage() {
             ))}
           </div>
           <div className="flex items-center gap-1">
+            <span className="text-[10px] text-muted" title="可多选; 只影响图上画哪些结构, 不影响计算">图层</span>
+            {LAYER_OPTIONS.map(opt => (
+              <button
+                key={opt.key}
+                type="button"
+                aria-pressed={layers[opt.key]}
+                onClick={() => toggleLayer(opt.key)}
+                className={`px-2 py-1 rounded-btn text-xs transition-colors ${
+                  layers[opt.key]
+                    ? 'bg-sky-400/[0.12] text-sky-300 border border-sky-400/30'
+                    : 'text-secondary hover:bg-elevated border border-transparent'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1">
             <span className="text-[10px] text-muted">口径</span>
             {PRICE_MODE_OPTIONS.map(opt => (
               <button
@@ -536,6 +590,7 @@ export function ChanPage() {
           <div className="min-w-0 rounded-card border border-border bg-elevated/30 p-3 relative">
             {linked && (
               <LinkedWeeklyChart
+                layers={layers}
                 symbol={symbol}
                 priceMode={priceMode}
                 dailyFrom={viewFrom ?? chan.data?.dates?.[0]}
@@ -876,6 +931,7 @@ function NestedPanel({
  * 周 K 的蜡烛与结构都复用周线级别的查询缓存 (切到周线级别时已取过就不重复请求)。
  */
 function LinkedWeeklyChart({
+  layers,
   symbol,
   priceMode,
   dailyFrom,
@@ -883,6 +939,7 @@ function LinkedWeeklyChart({
   syncRange,
   onRangeChange,
 }: {
+  layers: Layers
   symbol: string
   priceMode: PriceMode
   dailyFrom: string | undefined
@@ -939,14 +996,14 @@ function LinkedWeeklyChart({
     // 只取月线 / 周线色带 (日线色带画在下方日线图)
     const bands = flattenBands(chains, from).filter(b => b.tier <= 1)
     return {
-      strokes: (data.strokes ?? []).flatMap(x => clipStroke(x, from) ?? []),
-      segments: (data.segments ?? []).flatMap(x => clipStroke(x, from) ?? []),
+      strokes: (layers.strokes ? data.strokes ?? [] : []).flatMap(x => clipStroke(x, from) ?? []),
+      segments: (layers.segments ? data.segments ?? [] : []).flatMap(x => clipStroke(x, from) ?? []),
       divergences: (data.divergences ?? [])
         .filter(d => d.diverged && d.date >= from)
         .map(d => ({ date: d.date, price: d.price, direction: d.direction, scope: d.scope, diverged: d.diverged })),
       nestedBands: bands,
     }
-  }, [week.data, ohlc, chains])
+  }, [week.data, ohlc, chains, layers])
 
   const loading = kline.isLoading || week.isLoading
   return (
